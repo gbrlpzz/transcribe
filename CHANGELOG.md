@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.5.0 — For you and your agents
+
+- Agents: the app carries its own skill and `transcribe` command. One line
+  installs app, command and skill for Claude and other agents, and app
+  updates keep all three current (`install.sh`).
+- Fixed: launched by an agent or a terminal that declares no use of speech,
+  the CLI was killed by macOS without a word. It no longer asks for a
+  permission that files do not need (checked on macOS 26.7.3).
+- Fixed: Esc and an immediate restart let the cancelled dictation tear down
+  the new one, or hang it.
+- Fixed: a microphone change mid-dictation (AirPods connect) lost the rest.
+  Dictation carries on with the new one; with none left, it pastes what it
+  heard.
+- Fixed: custom hotkeys. 34 of 36 letters and digits registered another key.
+  If you had settled on one that worked by accident, check it.
+- Fixed: picking a language erased vocabulary added since launch. A
+  config.json with a mistake in it is now left alone.
+- Fixed: after a microphone failed to start, the next dictation recorded
+  nothing. A denied microphone now asks for the microphone.
+- Updater: installs only a bundle signed like the running app, and waits for
+  a running dictation or file.
+- README: no more claim that files can be dropped on the menu-bar icon.
+- Stress: 120 rapid start/stop/cancel cycles, a 30-minute mixed-language
+  recording complete to the sentence, memory flat at about 30 MB.
+- Debloat: app code 2,822 → 2,309 lines, binary 529,840 → 453,840 bytes.
+  Still nothing but Apple's frameworks.
+
 ## 1.4.0 — Polyglot
 
 - Auto now listens for your first three macOS languages at once instead of

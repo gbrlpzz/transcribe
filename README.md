@@ -2,12 +2,13 @@
 
 Dictation for you, transcription for your agents. A menu-bar app for macOS 26
 on Apple's on-device speech stack, and a command Claude and other agents can
-call. 529,840 bytes. No models, no Python, no ffmpeg, no server, no API key.
+call. 453,840 bytes. No models, no Python, no ffmpeg, no server, no API key.
 
     curl -fsSL https://raw.githubusercontent.com/gbrlpzz/transcribe/main/install.sh | bash
 
 Measured on an M4, warm: text is ready about 55 ms after you stop; the paste
-follows a fixed 120 ms later, a wait some apps need to accept it. A 4-minute file transcribes in 4,200 ms — RTF 0.0176×.
+follows a fixed 120 ms later, a wait some apps need to accept it. A 4-minute
+file transcribes in about 5 s in Auto, 4.3 s with the language pinned.
 
 ## Use
 

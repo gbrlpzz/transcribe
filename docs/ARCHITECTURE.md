@@ -25,8 +25,9 @@ menu-bar app (SwiftUI-free AppKit)          transcribe CLI
 Everything runs on Apple's on-device speech stack (macOS 26 `SpeechAnalyzer` /
 `SpeechTranscriber`). There is no server, port, or health endpoint, and nothing is
 archived: a dictation lives in the clipboard, a file transcript in the `.md` beside the
-audio. The CLI is the same binary invoked under the name `transcribe` — see
-skill/transcribe/SKILL.md.
+audio. The CLI is the same binary invoked under the name `transcribe`. The bundle carries
+that link and the agent skill side by side in `Contents/Resources/skill`, so one symlink to
+that folder installs both and app updates keep them current.
 
 Auto runs one transcriber per preferred language on the same audio. Each reports words
 with a time range and a confidence; `Transcript` scores the lanes second by second, takes
