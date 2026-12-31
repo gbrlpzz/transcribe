@@ -391,11 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveCancelled = false
         Task {
             // np-G1 ordering: mic first (guarded above), speech second.
-            guard await SpeechPermissions.ensureAuthorizedForDictation() else {
-                presentAlert(title: "Speech Recognition Needed",
-                             message: "Allow Transcribe to use speech recognition in System Settings, then dictate again.",
+            if let missing = await SpeechPermissions.firstMissing() {
+                let (name, pane) = missing == .microphone
+                    ? ("Microphone", "Privacy_Microphone") : ("Speech Recognition", "Privacy_SpeechRecognition")
+                presentAlert(title: "\(name) Access Needed",
+                             message: "Allow Transcribe under \(name) in System Settings, then dictate again.",
                              actionTitle: "Open System Settings",
-                             action: { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")!) })
+                             action: { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) })
                 return
             }
             do {

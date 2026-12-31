@@ -17,33 +17,30 @@ public enum SpeechPermissions {
         SFSpeechRecognizer.authorizationStatus()
     }
 
-    /// Mic + speech granted; requests in np-G1 order when not determined.
-    /// Denied/restricted => false and the caller must surface a visible,
-    /// actionable state — never a silent stall.
-    public static func ensureAuthorizedForDictation() async -> Bool {
-        switch microphoneStatus {
-        case .authorized: break
-        case .notDetermined:
-            guard await requestMicrophone() else { return false }
-        default: return false
-        }
-        switch speechStatus {
-        case .authorized: break
-        case .notDetermined:
-            guard await requestSpeech() else { return false }
-        default: return false
-        }
-        return true
+    public enum Permission: Equatable, Sendable { case microphone, speech }
+
+    /// The first permission dictation lacks, asked for in np-G1 order when not
+    /// determined; nil = good to go. Otherwise the caller must surface a
+    /// visible, actionable state — never a silent stall.
+    public static func firstMissing(microphone: () async -> Bool = requestMicrophone,
+                                    speech: () async -> Bool = requestSpeech) async -> Permission? {
+        guard await microphone() else { return .microphone }
+        guard await speech() else { return .speech }
+        return nil
     }
 
+    // Both prompt only when the user has not decided yet.
+
     public static func requestMicrophone() async -> Bool {
-        await withCheckedContinuation { cont in
+        if microphoneStatus == .authorized { return true }
+        return await withCheckedContinuation { cont in
             AVCaptureDevice.requestAccess(for: .audio) { ok in cont.resume(returning: ok) }
         }
     }
 
     public static func requestSpeech() async -> Bool {
-        await withCheckedContinuation { cont in
+        if speechStatus == .authorized { return true }
+        return await withCheckedContinuation { cont in
             SFSpeechRecognizer.requestAuthorization { status in
                 cont.resume(returning: status == .authorized)
             }

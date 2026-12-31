@@ -113,6 +113,14 @@ enum AppSafetyTests {
         try require(text.contains("bicycle") && text.contains("elephant"), "both halves: \(text)")
     }
 
+    static func theAlertNamesThePermissionThatIsMissing() async throws {
+        let yes = { () async -> Bool in true }, no = { () async -> Bool in false }
+        try requireEqual(await SpeechPermissions.firstMissing(microphone: yes, speech: yes), nil)
+        try requireEqual(await SpeechPermissions.firstMissing(microphone: no, speech: yes), .microphone)
+        try requireEqual(await SpeechPermissions.firstMissing(microphone: yes, speech: no), .speech)
+        try requireEqual(await SpeechPermissions.firstMissing(microphone: no, speech: no), .microphone, "asked first")
+    }
+
     // MARK: Updates
 
     /// A signed app bundle in `dir`; ad-hoc, so its requirement is its own hash.
@@ -158,6 +166,7 @@ enum AppSafetyTests {
             ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
             ("losingTheMicrophoneIsReported", losingTheMicrophoneIsReported),
             ("live_dictationSurvivesAMicrophoneChange", live_dictationSurvivesAMicrophoneChange),
+            ("theAlertNamesThePermissionThatIsMissing", theAlertNamesThePermissionThatIsMissing),
             ("updateMustBeIntactAndFromTheSameSigner", updateMustBeIntactAndFromTheSameSigner),
             ("updateWaitsUntilNothingIsRunning", updateWaitsUntilNothingIsRunning),
         ]
