@@ -325,7 +325,9 @@ final class DictationPill: NSPanel {
 
     func show(_ state: PillState) {
         DispatchQueue.main.async { [self] in
-            guard !(state == .hidden && currentState == .hidden && alphaValue == 0) else { return }
+            // Hidden or on its way: starting the glide again would finish the
+            // running one, whose onHidden asks for the next, without end.
+            guard state != .hidden || currentState != .hidden else { return }
             dismissWorkItem?.cancel()
             dismissWorkItem = nil
 
@@ -448,10 +450,9 @@ final class DictationPill: NSPanel {
             animator().alphaValue = 0
             container.layer?.setAffineTransform(CGAffineTransform(scaleX: 0.94, y: 0.94).translatedBy(x: 0, y: 4))
         }, completionHandler: { [weak self] in
-            guard let self else { return }
+            guard let self, self.currentState == .hidden else { return }   // shown again meanwhile
             self.orderOut(nil)
             self.container.layer?.setAffineTransform(.identity)
-            self.currentState = .hidden
             self.onHidden?()
         })
     }
