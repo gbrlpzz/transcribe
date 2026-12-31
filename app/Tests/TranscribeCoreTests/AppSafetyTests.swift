@@ -91,12 +91,19 @@ enum AppSafetyTests {
         try require(!UpdateGuard.sameSigner(same, as: running), "altered after signing")
     }
 
+    @MainActor static func updateWaitsUntilNothingIsRunning() async throws {
+        var checks = 0
+        await UpdateGuard.idle(poll: .milliseconds(1)) { checks += 1; return checks < 4 }
+        try requireEqual(checks, 4, "polls until idle, then returns")
+    }
+
     static var allTests: [(String, TestCase)] {
         [
             ("everyLetterAndDigitMapsToItsOwnKey", everyLetterAndDigitMapsToItsOwnKey),
             ("hotkeyParsesModifiersAndRejectsUnknownKeys", hotkeyParsesModifiersAndRejectsUnknownKeys),
             ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
             ("updateMustBeIntactAndFromTheSameSigner", updateMustBeIntactAndFromTheSameSigner),
+            ("updateWaitsUntilNothingIsRunning", updateWaitsUntilNothingIsRunning),
         ]
     }
 }

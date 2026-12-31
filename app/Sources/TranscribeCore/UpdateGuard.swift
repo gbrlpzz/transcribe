@@ -14,4 +14,9 @@ public enum UpdateGuard {
         else { return false }
         return SecStaticCodeCheckValidity(new, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess
     }
+
+    /// Returns once nothing is running.
+    @MainActor public static func idle(poll: Duration = .seconds(2), isBusy: () -> Bool) async {
+        while isBusy() { try? await Task.sleep(for: poll) }
+    }
 }

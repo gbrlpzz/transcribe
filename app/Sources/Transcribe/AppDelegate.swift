@@ -59,11 +59,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await localeManager.installMissingAutoLocales()
         }
         appReady = true
-        Updater.checkAndInstall()  // lean full-auto: silent unless updating
+        // Lean full-auto: silent unless updating, and never under a running job.
+        Updater.checkAndInstall { [weak self] in self?.isBusy ?? false }
         let urls = queuedOpenURLs
         queuedOpenURLs.removeAll()
         urls.forEach(handleOpenURL)
         startNextFileIfNeeded()
+    }
+
+    /// A pill stays up until after its paste, so it covers that moment too.
+    private var isBusy: Bool {
+        liveState != .idle || activeFileURL != nil || pill.isVisible || filePill.isVisible
+            || NSApp.modalWindow != nil
     }
 
     private func setupPill() {

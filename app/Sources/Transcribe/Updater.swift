@@ -45,9 +45,9 @@ enum Updater {
     /// cannot be replaced is not downloaded and retried in a loop.
     private static let skipFlag = "--no-update"
 
-    /// Check once and auto-install if newer. Silent on failure and when
-    /// already current.
-    static func checkAndInstall() {
+    /// Check once and auto-install if newer, once `isBusy` turns false. Silent
+    /// on failure and when already current.
+    static func checkAndInstall(isBusy: @escaping @MainActor () -> Bool) {
         guard !CommandLine.arguments.contains(skipFlag) else { return }
         latestRelease { version, zip in
             guard isNewer(version, than: currentVersion) else { return }
@@ -56,7 +56,7 @@ enum Updater {
                 NSWorkspace.shared.open(URL(string: "https://github.com/\(repo)/releases")!)
                 return
             }
-            performUpdate(zipURL: zip, version: version)
+            performUpdate(zipURL: zip, version: version, isBusy: isBusy)
         }
     }
 
@@ -76,7 +76,8 @@ enum Updater {
         }.resume()
     }
 
-    private static func performUpdate(zipURL: String, version: String) {
+    private static func performUpdate(zipURL: String, version: String,
+                                      isBusy: @escaping @MainActor () -> Bool) {
         // Update the bundle that is running, wherever it lives; a bare
         // `swift run` binary has no bundle to replace.
         let dest = Bundle.main.bundleURL
@@ -109,7 +110,10 @@ enum Updater {
                     NSLog("Transcribe: auto-update not staged, or not signed like %@", dest.path)
                     return
                 }
-                DispatchQueue.main.async { swapAndRelaunch(dest: dest) }
+                Task { @MainActor in
+                    await UpdateGuard.idle(isBusy: isBusy)
+                    swapAndRelaunch(dest: dest)
+                }
             } catch {
                 NSLog("Transcribe: auto-update failed (\(error.localizedDescription))")
             }
