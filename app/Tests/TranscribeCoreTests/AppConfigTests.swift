@@ -50,6 +50,35 @@ enum AppConfigTests {
         try? FileManager.default.removeItem(at: tmp)
     }
 
+    /// Runs `body` against a config.json holding `json`.
+    static func withConfig(_ json: String, _ body: () throws -> Void) throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("config-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        setenv("TRANSCRIBE_HOME", home.path, 1)
+        defer { unsetenv("TRANSCRIBE_HOME"); try? FileManager.default.removeItem(at: home) }
+        try Data(json.utf8).write(to: AppConfig.configURL())
+        try body()
+    }
+
+    @MainActor static func savingTheLanguageKeepsEverythingElseInTheFile() throws {
+        try withConfig(#"{"hotkey":"ctrl+x","vocabulary":["Kubernetes"],"mine":1}"#) {
+            try AppConfig.saveLocale("de-DE")
+            try requireEqual(AppConfig.load(), AppConfig(hotkey: "ctrl+x", locale: "de-DE", vocabulary: ["Kubernetes"]))
+            try require(String(contentsOf: AppConfig.configURL(), encoding: .utf8).contains("mine"), "unknown keys survive")
+            try AppConfig.saveLocale(nil)
+            try require(AppConfig.load().isLocaleAuto, "nil goes back to Auto")
+        }
+    }
+
+    @MainActor static func savingTheLanguageNeverOverwritesAFileItCannotRead() throws {
+        let typo = #"{"vocabulary":["Kubernetes",}"#
+        try withConfig(typo) {
+            do { try AppConfig.saveLocale("de-DE"); throw fail("must report the unreadable file") }
+            catch is TestFailure { throw fail("must report the unreadable file") } catch {}
+            try requireEqual(String(contentsOf: AppConfig.configURL(), encoding: .utf8), typo)
+        }
+    }
+
     static var allTests: [(String, TestCase)] {
         [
             ("legacyMinimalJSONGetsDefaultsForMissingKeys", legacyMinimalJSONGetsDefaultsForMissingKeys),
@@ -57,6 +86,8 @@ enum AppConfigTests {
             ("roundTripPreservesAllKeys", roundTripPreservesAllKeys),
             ("autoLocaleSemantics", autoLocaleSemantics),
             ("transcribeHomeOverrideHonored", transcribeHomeOverrideHonored),
+            ("savingTheLanguageKeepsEverythingElseInTheFile", savingTheLanguageKeepsEverythingElseInTheFile),
+            ("savingTheLanguageNeverOverwritesAFileItCannotRead", savingTheLanguageNeverOverwritesAFileItCannotRead),
         ]
     }
 }

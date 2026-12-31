@@ -263,8 +263,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func selectLanguage(_ item: NSMenuItem) {
         guard let value = item.representedObject as? String else { return }
         config.locale = value == "auto" ? nil : value
-        try? config.save()
         markSelectedLanguage()
+        do { try AppConfig.saveLocale(config.locale) } catch {
+            presentAlert(title: "Language Not Saved",
+                         message: "config.json has a mistake in it, so it was left as it is. The language applies until you quit.",
+                         actionTitle: "Show config.json",
+                         action: { NSWorkspace.shared.activateFileViewerSelecting([AppConfig.configURL()]) })
+        }
     }
 
     private func setupHotKey() {

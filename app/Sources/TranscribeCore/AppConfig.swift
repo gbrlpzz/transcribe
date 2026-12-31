@@ -64,7 +64,20 @@ public struct AppConfig: Codable, Equatable, Sendable {
         return cfg
     }
 
-    /// Persist back to config.json (menu Language submenu writes `locale`).
+    /// Set the language in config.json as it is on disk now: the file is
+    /// hand-edited while the app runs, so every other key stays as found, and
+    /// a file that does not parse is left alone (throws).
+    public static func saveLocale(_ locale: String?) throws {
+        guard let data = try? Data(contentsOf: configURL()) else { return try AppConfig(locale: locale).save() }
+        guard var keys = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.propertyListReadCorrupt)
+        }
+        keys["locale"] = locale
+        try JSONSerialization.data(withJSONObject: keys, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            .write(to: configURL(), options: [.atomic])
+    }
+
+    /// Write a whole config.json.
     /// Sorted keys + pretty printing, so the file stays hand-editable.
     public func save() throws {
         let url = AppConfig.configURL()
