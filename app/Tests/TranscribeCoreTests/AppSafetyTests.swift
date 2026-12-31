@@ -77,12 +77,13 @@ enum AppSafetyTests {
     /// Plays files one after the other, each in its own format — what the
     /// pipeline sees when another microphone takes over.
     final class SwitchingMicrophone: DictationAudioSource, @unchecked Sendable {
-        let files: [AVAudioFile]
-        init(_ files: [AVAudioFile]) { self.files = files }
+        let files: [AVAudioFile], rewinds: Bool
+        init(_ files: [AVAudioFile], rewinds: Bool = false) { self.files = files; self.rewinds = rewinds }
         var rawFormat: AVAudioFormat? { files[0].processingFormat }
         func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
                    onLost: @escaping @Sendable () -> Void) throws {
             for file in files {
+                if rewinds { file.framePosition = 0 }
                 while let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096),
                       (try? file.read(into: buffer)) != nil, buffer.frameLength > 0 { sink(buffer) }
             }
@@ -90,27 +91,51 @@ enum AppSafetyTests {
         func stop() {}
     }
 
-    @MainActor static func live_dictationSurvivesAMicrophoneChange() async throws {
+    /// Synthesized English clips, for tests that need the real recognizer.
+    @MainActor static func withSpeech(_ clips: [(text: String, rate: Int)],
+                                      _ body: @MainActor ([URL]) async throws -> Void) async throws {
         let service = SystemLocaleAssetService()
         guard let english = await service.canonical(Locale(identifier: "en-US")),
               await service.functionalProbe(english) else { throw TestSkipped("en-US assets absent") }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mic-\(UUID().uuidString)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("speech-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        func speak(_ text: String, rate: Int) throws -> AVAudioFile {
-            let url = dir.appendingPathComponent("\(rate).wav")
-            let say = try Process.run(URL(fileURLWithPath: "/usr/bin/say"), arguments: [
-                "-v", "Samantha", "-o", url.path, "--data-format=LEI16@\(rate)", text])
-            say.waitUntilExit()
-            return try AVAudioFile(forReading: url)
+        try await body(clips.enumerated().map { index, clip in
+            let url = dir.appendingPathComponent("\(index).wav")
+            try Process.run(URL(fileURLWithPath: "/usr/bin/say"), arguments: [
+                "-v", "Samantha", "-o", url.path, "--data-format=LEI16@\(clip.rate)", clip.text]).waitUntilExit()
+            return url
+        })
+    }
+
+    @MainActor static func live_dictationSurvivesAMicrophoneChange() async throws {
+        try await withSpeech([("The first microphone heard a yellow bicycle.", 48_000),
+                              ("The second microphone heard a purple elephant.", 16_000)]) { clips in
+            let engine = SpeechDictationEngine(audioSource: SwitchingMicrophone(try clips.map { try AVAudioFile(forReading: $0) }))
+            try engine.start(localeSetting: "en-US")
+            let text = try await engine.finish().get().lowercased()
+            try require(text.contains("bicycle") && text.contains("elephant"), "both halves: \(text)")
         }
-        let engine = SpeechDictationEngine(audioSource: SwitchingMicrophone([
-            try speak("The first microphone heard a yellow bicycle.", rate: 48_000),
-            try speak("The second microphone heard a purple elephant.", rate: 16_000),
-        ]))
-        try engine.start(localeSetting: "en-US")
-        let text = try await engine.finish().get().lowercased()
-        try require(text.contains("bicycle") && text.contains("elephant"), "both halves: \(text)")
+    }
+
+    /// Esc, then dictate again at once: whatever the cancelled session was in
+    /// the middle of — setting up, or transcribing — must not reach the new one.
+    @MainActor static func live_aCancelledSessionNeverTouchesTheNext() async throws {
+        try await withSpeech([("A yellow bicycle.", 48_000)]) { clips in
+            let engine = SpeechDictationEngine(audioSource: SwitchingMicrophone([try AVAudioFile(forReading: clips[0])], rewinds: true))
+            for (cycle, delay) in [0, 5, 20, 60, 150, 400].enumerated() {
+                try engine.start(localeSetting: "en-US")
+                try await Task.sleep(for: .milliseconds(delay))
+                let stopped = cycle % 2 == 0 ? Task { await engine.finish() } : nil
+                await Task.yield()
+                engine.cancel()
+                try engine.start(localeSetting: "en-US")
+                if case .success(let text)? = await stopped?.value { throw fail("cancelled, yet returned “\(text)”") }
+                try require(engine.isActive, "cycle \(cycle): the new session was torn down")
+                let text = try await engine.finish().get().lowercased()
+                try require(text.contains("bicycle"), "cycle \(cycle): “\(text)”")
+            }
+        }
     }
 
     static func theAlertNamesThePermissionThatIsMissing() async throws {
@@ -166,6 +191,7 @@ enum AppSafetyTests {
             ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
             ("losingTheMicrophoneIsReported", losingTheMicrophoneIsReported),
             ("live_dictationSurvivesAMicrophoneChange", live_dictationSurvivesAMicrophoneChange),
+            ("live_aCancelledSessionNeverTouchesTheNext", live_aCancelledSessionNeverTouchesTheNext),
             ("theAlertNamesThePermissionThatIsMissing", theAlertNamesThePermissionThatIsMissing),
             ("updateMustBeIntactAndFromTheSameSigner", updateMustBeIntactAndFromTheSameSigner),
             ("updateWaitsUntilNothingIsRunning", updateWaitsUntilNothingIsRunning),

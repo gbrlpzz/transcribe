@@ -206,11 +206,6 @@ final class IngestPipeline: @unchecked Sendable {
         continuation?.finish()
     }
 
-    func reset() {
-        lock.lock(); defer { lock.unlock() }
-        target = nil; converter = nil; continuation = nil; pendingRaw = []
-    }
-
     // Both run with the lock held.
 
     private func convertAndYield(_ raw: AVAudioPCMBuffer) {
@@ -316,6 +311,8 @@ public final class SpeechDictationEngine {
     // Per-session state (MainActor-confined).
     private var lanes: [Lane] = []
     private var analyzer: SpeechAnalyzer?
+    /// One per session, so it also tells sessions apart: work that resumes
+    /// after an await and finds another one here belongs to a cancelled one.
     private var ingest = IngestPipeline()
     private var resultTasks: [Task<Void, Never>] = []
     private var setupTask: Task<Void, Never>?
@@ -390,8 +387,11 @@ public final class SpeechDictationEngine {
             return .failure(DictationError.analysisFailed("not active"))
         }
         finishing = true
-        defer { finishing = false }
+        let mine = ingest
+        /// Why this session is over already: it failed, or was cancelled.
+        func ended() -> Error? { ingest === mine ? nil : pendingSessionError ?? CancellationError() }
         if let setupTask { await setupTask.value }          // ultra-short taps
+        if let over = ended() { return .failure(over) }
         if let err = sessionError ?? pendingSessionError {
             cleanup()
             pendingSessionError = nil
@@ -411,8 +411,9 @@ public final class SpeechDictationEngine {
             for task in resultTasks { await Self.awaitWithTimeout(task, seconds: 3) }
             drainMs = sinceStop()
         } catch {
-            sessionError = DictationError.analysisFailed(String(describing: error))
+            if ingest === mine { sessionError = DictationError.analysisFailed(String(describing: error)) }
         }
+        if let over = ended() { return .failure(over) }
 
         let text = chosenText()
         var m = Metrics(firstPartialMs: nil, finalizeMs: finalizeMs,
@@ -460,6 +461,7 @@ public final class SpeechDictationEngine {
             var ready = [Lane]()
             var darkNames = [String]()
             for lane in resolved {
+                try Task.checkCancellation()
                 if await laneReady(lane.transcriber) { ready.append(lane) }
                 else { darkNames.append(displayLanguage(lane.id)) }
             }
@@ -475,13 +477,14 @@ public final class SpeechDictationEngine {
                     darkNames.joined(separator: ", "))
             }
             resolved = ready
-            lanes = resolved
 
             let modules: [any SpeechModule] = resolved.map { $0.transcriber }
             guard let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
                 throw DictationError.assetsNotReady(
                     resolved.map { displayLanguage($0.id) }.joined(separator: "/"))
             }
+            try Task.checkCancellation()   // from here on this session's state is written
+            lanes = resolved
             let analyzer = SpeechAnalyzer(
                 modules: modules,
                 options: .init(priority: .userInitiated, modelRetention: .whileInUse))
@@ -495,10 +498,10 @@ public final class SpeechDictationEngine {
                 try ingest.bind(rawFormat: raw, target: target, continuation: cont)
             }
             try await analyzer.start(inputSequence: stream)
+            try Task.checkCancellation()
             startResultLoops(resolved)
-        } catch is CancellationError {
         } catch {
-            failSession(error)
+            if !Task.isCancelled { failSession(error) }
         }
     }
 
@@ -519,6 +522,7 @@ public final class SpeechDictationEngine {
             }
             if wanted.isEmpty { throw DictationError.speechUnavailable }
         }
+        try Task.checkCancellation()
         wordLevel = wanted.count > 1 || !vocabulary.isEmpty
         let preset = SpeechTranscriber.Preset.progressiveTranscription
         return wanted.map { locale in
@@ -543,11 +547,11 @@ public final class SpeechDictationEngine {
             let laneKey = ObjectIdentifier(lane.transcriber)
             resultTasks.append(Task { @MainActor [weak self] in
                 do {
-                    for try await r in lane.transcriber.results {
+                    for try await r in lane.transcriber.results where !Task.isCancelled {
                         self?.apply(r.text, isFinal: r.isFinal, laneKey: laneKey)
                     }
-                } catch is CancellationError {
                 } catch {
+                    if Task.isCancelled { return }
                     self?.failSession(DictationError.analysisFailed(String(describing: error)))
                 }
             })
@@ -616,7 +620,8 @@ public final class SpeechDictationEngine {
         resultTasks = []
         analyzer = nil
         lanes = []
-        ingest.reset()
+        ingest = IngestPipeline()
+        finishing = false
         committed = [:]; tail = [:]; words = [:]
         isActive = false
         sawText = false
@@ -628,12 +633,12 @@ public final class SpeechDictationEngine {
         sessionError = error
         source.stop()
         ingest.finishStream()
-        let doomed = analyzer
+        let doomed = analyzer, reported = finishing   // finish() returns it
         for t in resultTasks { t.cancel() }
         cleanup()
         if let doomed { Task { await doomed.cancelAndFinishNow() } }
         pendingSessionError = error
-        if !finishing { onFailure?(error.localizedDescription) }
+        if !reported { onFailure?(error.localizedDescription) }
     }
 
     private func resetSessionState() {

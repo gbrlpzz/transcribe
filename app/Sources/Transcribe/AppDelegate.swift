@@ -434,13 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       m.stopToTextMs ?? -1,
                       String(format: "%.0f", Date().timeIntervalSince(stopAt) * 1000))
             }
-            guard !liveCancelled else {
-                nativeActive = false
-                liveState = .idle
-                showIdleIcon()
-                refreshHUD()
-                return
-            }
+            // Cancelled: cancelDictation() has put everything away, and the
+            // next dictation may already be recording.
+            if case .failure(let error) = result, error is CancellationError { return }
+            guard !liveCancelled else { return }
             // Tear session state down BEFORE showing the result flash, or the
             // trailing refreshHUD()'s pill.show(.hidden) kills it instantly.
             nativeActive = false
