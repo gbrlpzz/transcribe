@@ -5,13 +5,14 @@ cd "$(dirname "$0")"
 
 echo "→ building Swift release binary…"
 swift build -c release --product Transcribe \
-    -Xswiftc -Osize -Xlinker -dead_strip -Xlinker -s -Xlinker -no_function_starts
+    -Xswiftc -Osize -Xlinker -dead_strip -Xlinker -no_function_starts -Xlinker -no_exported_symbols
 
 APP="dist/Transcribe.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp .build/release/Transcribe "$APP/Contents/MacOS/Transcribe"
+strip "$APP/Contents/MacOS/Transcribe"
 # NOTE: no in-bundle "transcribe" alias - APFS is case-insensitive and the
 # lowercase name collides with "Transcribe". It sits in Resources/skill
 # instead, next to the agent skill that calls it.

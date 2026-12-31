@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 import Speech
-import os
 
 // Live dictation lane — Leggerissimo design §3 (R41/R42a).
 //
@@ -115,47 +114,6 @@ public final class MicrophoneTapSource: DictationAudioSource, @unchecked Sendabl
         let mapped = max(0, min(1, (db + 55) / 55))
         lock.lock(); _level = mapped; lock.unlock()
     }
-}
-
-/// File reader for verification/bench: paces chunks at realtime × speed so
-/// latency numbers mirror live-mic conditions (recognition frontier near the
-/// playback head, short volatile tail at stop).
-public final class FileBufferSource: DictationAudioSource, @unchecked Sendable {
-    private let url: URL
-    private let chunkFrames: AVAudioFrameCount
-    private let speed: Double
-    private let lock = NSLock()
-    private var _rawFormat: AVAudioFormat?
-    private var feedTask: Task<Void, Never>?
-
-    public init(url: URL, chunkFrames: AVAudioFrameCount = 4096, speed: Double = 1.0) {
-        self.url = url
-        self.chunkFrames = chunkFrames
-        self.speed = speed
-    }
-
-    public var rawFormat: AVAudioFormat? { lock.lock(); defer { lock.unlock() }; return _rawFormat }
-
-    public func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
-                      onLost: @escaping @Sendable () -> Void) throws {
-        let file = try AVAudioFile(forReading: url)
-        let fmt = file.processingFormat
-        lock.lock(); _rawFormat = fmt; lock.unlock()
-        let chunkDur = Double(chunkFrames) / fmt.sampleRate
-        feedTask = Task { [chunkFrames, speed] in
-            while !Task.isCancelled {
-                guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunkFrames) else { break }
-                do { try file.read(into: buf, frameCount: chunkFrames) } catch { break }
-                guard buf.frameLength > 0 else { break }
-                sink(buf)
-                if speed > 0 {
-                    try? await Task.sleep(for: Duration.seconds(chunkDur / speed))
-                }
-            }
-        }
-    }
-
-    public func stop() { feedTask?.cancel(); feedTask = nil }
 }
 
 // MARK: - Converter + stream pump (all cross-thread state lives here)
@@ -296,17 +254,13 @@ public final class SpeechDictationEngine {
     /// is intact: finish() returns it.
     public var onInputLost: (() -> Void)?
 
-    /// HUD waveform level (thread-safe read through the source).
-    public var levelProvider: () -> Float {
-        guard let tap = source as? MicrophoneTapSource else { return { 0 } }
-        return { [tap] in tap.level }
-    }
+    /// HUD waveform level, 0…1.
+    public var level: Float { (source as? MicrophoneTapSource)?.level ?? 0 }
 
     public private(set) var isActive = false
 
     private let localeManager: LocaleManager?
     private let source: any DictationAudioSource
-    private let signposter = OSSignposter(subsystem: "app.transcribe", category: "dictation")
 
     // Per-session state (MainActor-confined).
     private var lanes: [Lane] = []
@@ -361,7 +315,6 @@ public final class SpeechDictationEngine {
         self.vocabulary = vocabulary
         isActive = true
         startedAt = now()
-        signposter.emitEvent("dictation.begin")
         let ingest = self.ingest
         do {
             try source.start(sink: { ingest.deliver($0) }, onLost: { [weak self] in
@@ -398,7 +351,6 @@ public final class SpeechDictationEngine {
             return .failure(err)
         }
         stopRequestedAt = now()
-        signposter.emitEvent("dictation.stopRequested")
         source.stop()
         ingest.finishStream()
 
@@ -420,7 +372,6 @@ public final class SpeechDictationEngine {
                         drainMs: drainMs, stopToTextMs: sinceStop())
         if firstPartialAt > startedAt { m.firstPartialMs = (firstPartialAt - startedAt) * 1000 }
         lastMetrics = m
-        signposter.emitEvent("dictation.finalized")
         let error = sessionError ?? pendingSessionError
         cleanup()
         pendingSessionError = nil
@@ -573,7 +524,6 @@ public final class SpeechDictationEngine {
         if !sawText && !text.isEmpty {
             sawText = true
             firstPartialAt = now()
-            signposter.emitEvent("dictation.firstPartial")
         }
     }
 

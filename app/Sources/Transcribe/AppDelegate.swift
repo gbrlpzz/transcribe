@@ -1,46 +1,35 @@
 import AppKit
-import Carbon
-import ApplicationServices
 import ServiceManagement
 import Speech
-import os
 import TranscribeCore
 import TranscribeCLI
 
-/// AppKit delegate: everything here runs on the main actor (menu bar app,
-/// single UI thread). The native dictation engine is @MainActor too, so the
-/// lane wiring stays synchronous and race-free.
+/// The menu-bar app: hotkey, pill, paste, file queue. Everything here and the
+/// dictation engine run on the main actor, so the wiring stays synchronous.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private var hotKey: HotKey?
     private let pill = DictationPill()
     private let filePill = DictationPill()
     private let localeManager = LocaleManager()
-    private var nativeEngine: SpeechDictationEngine!
-    private var nativeActive = false
-    private let signposter = OSSignposter(subsystem: "app.transcribe", category: "dictation")
-    private var fileHUDVisible = false
+    private lazy var engine = SpeechDictationEngine(localeManager: localeManager)
     private var config = AppConfig.load()
 
     private enum LiveState { case idle, recording, transcribing }
     private var liveState: LiveState = .idle
     private var liveCancelled = false
+    private var escapeMonitors: [Any] = []
 
+    private var ready = false
     private var fileQueue: [URL] = []
-    private var activeFileURL: URL?
-    private var fileRequestID: UUID?
+    private var activeFile: URL?
     private var fileTask: Task<Void, Never>?
-    private var pendingFileStatuses: [DictationPill.PillState] = []
-    private var appReady = false
-    private var queuedOpenURLs: [URL] = []
-    private var globalEscapeMonitor: Any?
-    private var localEscapeMonitor: Any?
+    /// A file finished and its check mark has not been shown yet.
+    private var fileDone = false
 
-    // menu handles
-    private var setupItem: NSMenuItem!
-    private var languageMenu: NSMenu!
-    private var languageItems: [(id: String, title: String)]?
+    private let setupItem = NSMenuItem(title: "Enable Accessibility to Paste…", action: #selector(openSetup), keyEquivalent: "")
+    private let languageMenu = NSMenu()
+    private var languages: [(id: String, title: String)] = []
     private var autoTitle = "Auto"
 
     // MARK: - Lifecycle
@@ -49,549 +38,296 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Launch at login: first registration asks once (Login Items); later
         // launches are idempotent no-ops, silent if the user opted out.
         try? SMAppService.mainApp.register()
-        nativeEngine = SpeechDictationEngine(localeManager: localeManager)
-        nativeEngine.onFailure = { [weak self] message in self?.handleNativeFailure(message) }
-        nativeEngine.onInputLost = { [weak self] in self?.stopDictation() }   // keep what was said
+        engine.onFailure = { [weak self] message in
+            self?.endDictation()
+            self?.presentAlert("Dictation Unavailable", message)
+        }
+        engine.onInputLost = { [weak self] in self?.stopDictation() }   // keep what was said
+        pill.levelProvider = { [weak self] in self?.engine.level ?? 0 }
+        pill.onCancel = { [weak self] in self?.cancelDictation() }
+        filePill.onCancel = { [weak self] in self?.cancelFiles() }
+        pill.onHidden = { [weak self] in self?.refreshHUD() }
+        filePill.onHidden = pill.onHidden
         setupStatusItem()
         setupHotKey()
-        setupPill()
         Task {
             await localeManager.bootstrap()
             await localeManager.installMissingAutoLocales()
         }
-        appReady = true
-        // Lean full-auto: silent unless updating, and never under a running job.
-        Updater.checkAndInstall { [weak self] in self?.isBusy ?? false }
-        let urls = queuedOpenURLs
-        queuedOpenURLs.removeAll()
-        urls.forEach(handleOpenURL)
-        startNextFileIfNeeded()
+        // Silent unless updating, and never under a running job.
+        Task { await Updater.run { [weak self] in self?.isBusy ?? false } }
+        ready = true
+        startNextFile()
+    }
+
+    /// Finder and the Quick Action hand files over as open-file events; on a
+    /// cold launch they arrive first and wait in the queue.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        fileQueue += urls.filter(\.isFileURL)
+        startNextFile()
     }
 
     /// A pill stays up until after its paste, so it covers that moment too.
     private var isBusy: Bool {
-        liveState != .idle || activeFileURL != nil || pill.isVisible || filePill.isVisible
-            || NSApp.modalWindow != nil
-    }
-
-    private func setupPill() {
-        // One animation clock: the waveform reads the native input meter directly.
-        pill.levelProvider = { [weak self] in self?.nativeEngine.levelProvider() ?? 0 }
-        pill.onCancel = { [weak self] _ in
-            self?.cancelDictation()
-        }
-        pill.onHidden = { [weak self] in
-            self?.refreshHUD()
-        }
-        filePill.onCancel = { [weak self] _ in
-            self?.cancelFileTranscription()
-        }
-        filePill.onHidden = { [weak self] in
-            self?.refreshHUD()
-        }
-    }
-
-    // Finder and the Quick Action hand files over as open-file events.
-    // Defer them until the native lanes exist on a cold launch.
-    func application(_ application: NSApplication, open urls: [URL]) {
-        NSLog("Transcribe: received open URLs (%ld)", urls.count)
-        if !appReady {
-            queuedOpenURLs.append(contentsOf: urls)
-            return
-        }
-        urls.forEach(handleOpenURL)
-    }
-
-    func application(_ application: NSApplication, openFiles filenames: [String]) {
-        NSLog("Transcribe: received open files (%ld)", filenames.count)
-        let urls = filenames.map { URL(fileURLWithPath: $0) }
-        if !appReady {
-            queuedOpenURLs.append(contentsOf: urls)
-        } else {
-            urls.forEach(enqueueFile)
-        }
-        application.reply(toOpenOrPrint: .success)
-    }
-
-    private func handleOpenURL(_ url: URL) {
-        guard url.isFileURL else {
-            NSLog("Transcribe: ignoring unsupported URL %@", absoluteStringOf(url))
-            return
-        }
-        enqueueFile(url)
-    }
-
-    private func absoluteStringOf(_ url: URL) -> String { url.absoluteString }
-
-    private func startEscapeMonitoring() {
-        stopEscapeMonitoring()
-        globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // 53 == kVK_Escape
-                DispatchQueue.main.async {
-                    self?.cancelDictation()
-                }
-            }
-        }
-        localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                DispatchQueue.main.async {
-                    self?.cancelDictation()
-                }
-                return nil // swallows the event
-            }
-            return event
-        }
-    }
-
-    private func stopEscapeMonitoring() {
-        if let m = globalEscapeMonitor {
-            NSEvent.removeMonitor(m)
-            globalEscapeMonitor = nil
-        }
-        if let m = localEscapeMonitor {
-            NSEvent.removeMonitor(m)
-            localEscapeMonitor = nil
-        }
+        liveState != .idle || activeFile != nil || pill.isVisible || filePill.isVisible || NSApp.modalWindow != nil
     }
 
     // MARK: - Status item & menu
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        showIdleIcon()
-        statusItem.button?.toolTip = "Transcribe — tap \(hotKeyLabel()) to start and stop dictation"
+        statusItem.button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "Transcribe")
 
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-
-        // contextual setup row: only appears when something needs attention
-        setupItem = NSMenuItem(title: "", action: #selector(openSetup), keyEquivalent: "")
         setupItem.target = self
-        setupItem.isHidden = true
         menu.addItem(setupItem)
-
-        languageMenu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Language", action: nil, keyEquivalent: ""))
-        menu.item(at: menu.numberOfItems - 1)?.submenu = languageMenu
-        refreshLanguageMenu()
-
+        menu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         menu.addItem(.separator())
-
-        menu.addItem(NSMenuItem(title: "About Transcribe", action: #selector(showAbout),
-                                keyEquivalent: ""))
-        let quit = NSMenuItem(title: "Quit Transcribe", action: #selector(NSApplication.terminate(_:)),
-                              keyEquivalent: "q")
-        quit.target = NSApplication.shared
-        menu.addItem(quit)
-
+        menu.addItem(withTitle: "About Transcribe", action: #selector(showAbout), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quit Transcribe", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
-    }
-
-    // MARK: - Menu bar appearance
-
-    private func showIdleIcon() {
-        statusItem.button?.image = Self.templateImage("mic")
-        statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.contentTintColor = fileHUDVisible ? .systemOrange : nil
-        statusItem.button?.title = ""
-    }
-
-    private func showRecording() {
-        statusItem.button?.image = Self.templateImage("mic")
-        statusItem.button?.contentTintColor = .systemRed
         refreshHUD()
-    }
 
-    private func showTranscribing() {
-        statusItem.button?.contentTintColor = fileHUDVisible ? .systemOrange : nil
-        refreshHUD()
-    }
-
-    private func flashResult() {
-        statusItem.button?.contentTintColor = fileHUDVisible ? .systemOrange : nil
-        pill.setPresentation(compact: fileHUDVisible,
-                             horizontalOffset: fileHUDVisible ? -18 : 0)
-        pill.show(.success)
-    }
-
-    // MARK: - Setup & language rows
-
-    private func refreshSetupState() {
-        guard !AXIsProcessTrusted() else {
-            setupItem.isHidden = true
-            return
-        }
-        setupItem.title = "Enable Accessibility to Paste…"
-        setupItem.isHidden = false
-    }
-
-    private func refreshLanguageMenu() {
-        guard let languageMenu else { return }
-        languageMenu.removeAllItems()
-        addLanguageItem(autoTitle, value: "auto", to: languageMenu)
-        languageMenu.addItem(.separator())
-        // The supported set is fixed for the life of the process: fetch it
-        // once, then every later menu open rebuilds synchronously (no rows
-        // popping in under the cursor).
-        if let languageItems {
-            for (id, title) in languageItems { addLanguageItem(title, value: id, to: languageMenu) }
-            markSelectedLanguage()
-            return
-        }
-        Task { @MainActor [weak self] in
+        // The supported set is fixed for the life of the process.
+        Task {
             let locales = await SpeechTranscriber.supportedLocales
-            guard let self, self.languageItems == nil, !locales.isEmpty else { return }
             // Auto names the languages it listens for: "Auto (English, German, Italian)".
             let auto = LocaleManager.autoLocales(preferred: LocaleManager.preferredLocales(), supported: locales)
                 .compactMap { $0.language.languageCode.flatMap { Locale.current.localizedString(forLanguageCode: $0.identifier) } }
-            if !auto.isEmpty { self.autoTitle = "Auto (\(auto.joined(separator: ", ")))" }
-            self.languageItems = locales
-                .map { LocaleManager.bcp47($0) }
+            if !auto.isEmpty { autoTitle = "Auto (\(auto.joined(separator: ", ")))" }
+            languages = locales.map(LocaleManager.bcp47)
                 .map { (id: $0, title: Locale.current.localizedString(forIdentifier: $0) ?? $0) }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-            self.refreshLanguageMenu()
         }
     }
 
-    private func addLanguageItem(_ title: String, value: String, to menu: NSMenu) {
-        let item = NSMenuItem(title: title, action: #selector(selectLanguage(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = value
-        menu.addItem(item)
-    }
-
-    private func markSelectedLanguage() {
+    func menuWillOpen(_ menu: NSMenu) {
+        setupItem.isHidden = AXIsProcessTrusted()
         let selected = config.isLocaleAuto ? "auto" : config.locale?.lowercased()
-        for item in languageMenu.items {
-            item.state = (item.representedObject as? String)?.lowercased() == selected ? .on : .off
+        languageMenu.removeAllItems()
+        for (id, title) in [("auto", autoTitle)] + languages {
+            let item = languageMenu.addItem(withTitle: title, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            item.state = id == selected ? .on : .off
+            if id == "auto" { languageMenu.addItem(.separator()) }
         }
     }
 
     @objc private func selectLanguage(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String else { return }
-        config.locale = value == "auto" ? nil : value
-        markSelectedLanguage()
+        let id = item.representedObject as? String
+        config.locale = id == "auto" ? nil : id
         do { try AppConfig.saveLocale(config.locale) } catch {
-            presentAlert(title: "Language Not Saved",
-                         message: "config.json has a mistake in it, so it was left as it is. The language applies until you quit.",
-                         actionTitle: "Show config.json",
-                         action: { NSWorkspace.shared.activateFileViewerSelecting([AppConfig.configURL()]) })
+            presentAlert("Language Not Saved",
+                         "config.json has a mistake in it, so it was left as it is. The language applies until you quit.",
+                         button: "Show config.json", action: showConfig)
         }
     }
+
+    @objc private func openSetup() { openPrivacySettings("Accessibility") }
+
+    @objc private func showAbout() { presentAlert("Transcribe \(Updater.currentVersion)", "") }
 
     private func setupHotKey() {
-        guard let parsed = KeyCombo.parse(config.hotkey) else {
-            NSLog("Transcribe: could not parse hotkey %@", config.hotkey)
-            return
+        guard let combo = KeyCombo.parse(config.hotkey) else {
+            return NSLog("Transcribe: could not parse hotkey %@", config.hotkey)
         }
-        let hk = HotKey()
-        hk.onAction = { [weak self] _ in
-            // Tap-to-toggle: first tap starts recording, second tap stops and
-            // transcribes. No press-and-hold, no accidental releases.
-            self?.toggleDictation()
+        // Tap-to-toggle: first tap starts recording, second tap stops and
+        // transcribes. No press-and-hold, no accidental releases.
+        let registered = HotKey.register(combo) { [weak self] in
+            switch self?.liveState {
+            case .idle: self?.startDictation()
+            case .recording: self?.stopDictation()
+            default: break
+            }
         }
-        if !hk.register(modifiers: parsed.modifiers, keyCode: parsed.keyCode) {
+        if !registered {
             // Make sure there is a file to edit: defaults never touch disk.
             if !FileManager.default.fileExists(atPath: AppConfig.configURL().path) { try? config.save() }
-            presentAlert(title: "Hotkey Not Available",
-                         message: "\(hotKeyLabel()) is already in use by another app.\n\nSet \"hotkey\" in config.json (for example \"ctrl+option+space\"), then relaunch Transcribe.",
-                         actionTitle: "Show config.json",
-                         action: { NSWorkspace.shared.activateFileViewerSelecting([AppConfig.configURL()]) })
+            presentAlert("Hotkey Not Available",
+                         "\(hotKeyLabel) is already in use by another app.\n\nSet \"hotkey\" in config.json (for example \"ctrl+option+space\"), then relaunch Transcribe.",
+                         button: "Show config.json", action: showConfig)
         }
-        hotKey = hk
     }
 
-    private func hotKeyLabel() -> String {
-        let parts = config.hotkey.split(separator: "+").map(String.init)
-        let symbols: [String: String] = [
-            "ctrl": "⌃", "control": "⌃", "option": "⌥", "alt": "⌥",
-            "shift": "⇧", "cmd": "⌘", "command": "⌘",
-        ]
-        return parts.map { symbols[$0.lowercased()] ?? $0.capitalized }.joined(separator: "")
+    private var hotKeyLabel: String {
+        let symbols = ["ctrl": "⌃", "control": "⌃", "option": "⌥", "alt": "⌥", "shift": "⇧", "cmd": "⌘", "command": "⌘"]
+        return config.hotkey.split(separator: "+").map { symbols[$0.lowercased()] ?? $0.capitalized }.joined()
     }
 
-    // MARK: - Dictation
+    // MARK: - HUD
 
     /// Keep the two panels as one centered notch cluster. A file is a large
     /// pill by itself. Once live dictation joins, the live pill becomes medium
     /// on the left and the file pill becomes a circular activity indicator on
     /// the right.
     private func refreshHUD() {
-        let shouldShowFile = activeFileURL != nil || !pendingFileStatuses.isEmpty
-        fileHUDVisible = shouldShowFile
-        let concurrent = shouldShowFile && liveState != .idle
-        statusItem.button?.contentTintColor = shouldShowFile
-            ? .systemOrange
-            : (liveState == .recording ? .systemRed : nil)
-        statusItem.button?.toolTip = shouldShowFile
+        let file = activeFile != nil || fileDone
+        let both = file && liveState != .idle
+        statusItem.button?.contentTintColor = file ? .systemOrange : (liveState == .recording ? .systemRed : nil)
+        statusItem.button?.toolTip = file
             ? "Transcribe — file transcription in progress"
-            : "Transcribe — tap \(hotKeyLabel()) to start and stop dictation"
+            : "Transcribe — tap \(hotKeyLabel) to start and stop dictation"
 
         // The offsets keep the entire medium-pill + circle cluster centered.
-        filePill.setPresentation(compact: concurrent,
-                                 circle: concurrent,
-                                 horizontalOffset: concurrent ? 63 : 0)
-        if let file = activeFileURL {
-            filePill.show(.transcribing(fileName: file.lastPathComponent))
-        } else if let status = pendingFileStatuses.first {
-            pendingFileStatuses.removeFirst()
-            filePill.show(status)
+        filePill.setPresentation(compact: both, circle: both, horizontalOffset: both ? 63 : 0)
+        if let activeFile {
+            filePill.show(.transcribing(fileName: activeFile.lastPathComponent))
         } else {
-            filePill.show(.hidden)
+            filePill.show(fileDone ? .fileSuccess : .hidden)
+            fileDone = false
         }
 
-        pill.setPresentation(compact: shouldShowFile,
-                             horizontalOffset: shouldShowFile ? -18 : 0)
+        pill.setPresentation(compact: file, horizontalOffset: file ? -18 : 0)
         switch liveState {
-        case .recording:
-            pill.show(.recording)
-        case .transcribing:
-            pill.show(.transcribing(fileName: nil))
-        case .idle:
-            pill.show(.hidden)
+        case .recording: pill.show(.recording)
+        case .transcribing: pill.show(.transcribing(fileName: nil))
+        case .idle: pill.show(.hidden)
         }
     }
 
-    @objc private func toggleDictation() {
-        switch liveState {
-        case .idle: startDictation()
-        case .recording: stopDictation()
-        case .transcribing: break
-        }
-    }
+    // MARK: - Dictation
 
     private func startDictation() {
-        guard liveState == .idle else { return }
-        startDictationNative()
-    }
-
-    private func stopDictation() {
-        guard liveState == .recording, !liveCancelled else { return }
-        stopDictationNative()
-    }
-
-    @objc private func cancelDictation() {
-        guard liveState != .idle else { return }
-        liveCancelled = true
-        stopEscapeMonitoring()
-        if nativeActive { nativeEngine.cancel() }
-        nativeActive = false
-        liveState = .idle
-        showIdleIcon()
-        pill.cancel()
-        NSSound(named: NSSound.Name("Blow"))?.play()
-        refreshHUD()
-    }
-
-    // MARK: - Native dictation lane
-
-
-    private func startDictationNative() {
         liveCancelled = false
         Task {
-            // np-G1 ordering: mic first (guarded above), speech second.
             if let missing = await SpeechPermissions.firstMissing() {
                 let (name, pane) = missing == .microphone
-                    ? ("Microphone", "Privacy_Microphone") : ("Speech Recognition", "Privacy_SpeechRecognition")
-                presentAlert(title: "\(name) Access Needed",
-                             message: "Allow Transcribe under \(name) in System Settings, then dictate again.",
-                             actionTitle: "Open System Settings",
-                             action: { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) })
-                return
+                    ? ("Microphone", "Microphone") : ("Speech Recognition", "SpeechRecognition")
+                return presentAlert("\(name) Access Needed",
+                                    "Allow Transcribe under \(name) in System Settings, then dictate again.",
+                                    button: "Open System Settings") { self.openPrivacySettings(pane) }
             }
             do {
                 // Re-read per dictation: vocabulary edits apply without a relaunch.
-                try nativeEngine?.start(localeSetting: config.locale,
-                                        vocabulary: AppConfig.load().vocabulary)
-                nativeActive = true
+                try engine.start(localeSetting: config.locale, vocabulary: AppConfig.load().vocabulary)
                 liveState = .recording
-                showRecording()
-                startEscapeMonitoring()
-                NSSound(named: NSSound.Name("Pop"))?.play()
-            } catch {
-                liveState = .idle
-                showIdleIcon()
                 refreshHUD()
-                presentAlert(title: "Can't Record", message: error.localizedDescription)
+                watchEscape()
+                play("Pop")
+            } catch {
+                presentAlert("Can't Record", error.localizedDescription)
             }
         }
     }
 
-    private func stopDictationNative() {
-        guard let eng = nativeEngine else { return }
+    private func stopDictation() {
+        guard liveState == .recording else { return }
         liveState = .transcribing
-        showTranscribing()
-        NSSound(named: NSSound.Name("Tink"))?.play()
-        let stopAt = Date()
-        signposter.emitEvent("dictation.stopRequested")
+        refreshHUD()
+        play("Tink")
         Task {
-            let result = await eng.finish()
-            if let m = eng.lastMetrics {
-                NSLog("DICTATION firstPartial=%@ms finalize=%.0fms drain=%.0fms stopToText=%.0fms wall(stop→paste-entry branch)=%@",
-                      m.firstPartialMs.map { String(format: "%.0f", $0) } ?? "-",
-                      m.finalizeMs ?? -1, m.drainMs ?? -1,
-                      m.stopToTextMs ?? -1,
-                      String(format: "%.0f", Date().timeIntervalSince(stopAt) * 1000))
-            }
+            let result = await engine.finish()
             // Cancelled: cancelDictation() has put everything away, and the
             // next dictation may already be recording.
+            if liveCancelled { return }
             if case .failure(let error) = result, error is CancellationError { return }
-            guard !liveCancelled else { return }
-            // Tear session state down BEFORE showing the result flash, or the
-            // trailing refreshHUD()'s pill.show(.hidden) kills it instantly.
-            nativeActive = false
-            liveState = .idle
-            stopEscapeMonitoring()
-            showIdleIcon()
+            endDictation(keepPill: true)
             switch result {
-            case .success(let raw):
-                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty {
-                    showIdleIcon()
-                    pill.show(.hidden)
-                } else if AXIsProcessTrusted() {
-                    signposter.emitEvent("dictation.pasteEntry")   // AC-D1 endpoint
-                    Paste.paste(text)
-                    Paste.clearIfUnchanged(text)
-                    flashResult()
-                } else {
-                    // Accessibility missing: leave the text on the pasteboard
-                    // so Cmd+V still works manually (0.6.0 parity).
-                    signposter.emitEvent("dictation.pasteEntry")
-                    Paste.copyOnly(text)
-                    Paste.clearIfUnchanged(text)
-                    flashResult()
-                }
-            case .failure(let error):
-                showIdleIcon()
+            case .success(""):
                 pill.show(.hidden)
-                presentAlert(title: "Transcription Failed",
-                             message: error.localizedDescription)
+            case .success(let text):
+                // Without Accessibility the text waits on the pasteboard.
+                Paste.copy(text)
+                if AXIsProcessTrusted() { Paste.commandV() }
+                pill.show(.success)
+            case .failure(let error):
+                pill.show(.hidden)
+                presentAlert("Transcription Failed", error.localizedDescription)
             }
         }
     }
 
-    /// Engine already cleaned itself; tear down session UI visibly (AC-D4:
-    /// never a silent wait).
-    private func handleNativeFailure(_ message: String) {
-        nativeActive = false
+    private func cancelDictation() {
+        guard liveState != .idle else { return }
+        liveCancelled = true
+        engine.cancel()
+        endDictation()
+        play("Blow")
+    }
+
+    /// `keepPill`: the caller shows the outcome in it.
+    private func endDictation(keepPill: Bool = false) {
         liveState = .idle
-        stopEscapeMonitoring()
-        showIdleIcon()
+        escapeMonitors.forEach(NSEvent.removeMonitor)
+        escapeMonitors = []
+        if !keepPill { refreshHUD() }
+    }
+
+    private func watchEscape() {
+        let cancel = { [weak self] (event: NSEvent) -> Bool in
+            guard event.keyCode == 53 /* Esc */ else { return false }
+            DispatchQueue.main.async { self?.cancelDictation() }
+            return true
+        }
+        escapeMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { _ = cancel($0) },
+            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { cancel($0) ? nil : $0 },
+        ].compactMap { $0 }
+    }
+
+    // MARK: - Files
+
+    private func startNextFile() {
+        guard ready, activeFile == nil else { return }
+        if !fileQueue.isEmpty {
+            let url = fileQueue.removeFirst()
+            activeFile = url
+            fileTask = Task { await transcribe(url) }
+        }
         refreshHUD()
-        pill.show(.hidden)
-        presentAlert(title: "Dictation Unavailable", message: message)
     }
 
-    /// Design §3.10: nothing archives. The transcript lives in the clipboard
-    /// and (for files) in the .md beside the audio — the app forgets the rest.
-    private func enqueueFile(_ url: URL) {
-        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
-            refreshHUD()
-            return
-        }
-        fileQueue.append(url)
-        startNextFileIfNeeded()
-    }
-
-    private func startNextFileIfNeeded() {
-        guard activeFileURL == nil, let url = fileQueue.first else {
-            refreshHUD()
-            return
-        }
-        fileQueue.removeFirst()
-        activeFileURL = url
-        let requestID = UUID()
-        fileRequestID = requestID
-        refreshHUD()
-        fileTask = Task { [weak self] in
-            await self?.runFile(url, requestID: requestID)
-        }
-    }
-
-    private func runFile(_ url: URL, requestID: UUID) async {
+    private func transcribe(_ url: URL) async {
         do {
             try await TranscribeCLI.ensureSpeechAuthorized()
             let locales = try await TranscribeCLI.fileLocales(
                 localeManager, pinned: config.isLocaleAuto ? nil : config.locale)
-            let output = try await FileTranscriber.transcribe(
-                url: url, locales: locales, vocabulary: AppConfig.load().vocabulary)
-            guard activeFileURL == url, fileRequestID == requestID, !Task.isCancelled else { return }
-            let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = try await FileTranscriber.transcribe(
+                url: url, locales: locales, vocabulary: AppConfig.load().vocabulary).text
+            if Task.isCancelled { return }
             if !text.isEmpty {
-                _ = try FileTranscriber.writeMarkdown(audioPath: url, text: output.text)
-                pendingFileStatuses.append(.fileSuccess)
+                _ = try FileTranscriber.writeMarkdown(audioPath: url, text: text)
+                fileDone = true
             }
-        } catch is CancellationError {
-            return
         } catch {
-            guard activeFileURL == url, fileRequestID == requestID else { return }
+            if Task.isCancelled { return }
             NSLog("Transcribe: file failed %@ — %@", url.path, String(describing: error))
         }
-        guard activeFileURL == url, fileRequestID == requestID else { return }
-        fileTask = nil
-        fileRequestID = nil
-        activeFileURL = nil
-        startNextFileIfNeeded()
+        activeFile = nil
+        startNextFile()
     }
 
-    private func cancelFileTranscription() {
+    private func cancelFiles() {
         fileTask?.cancel()
-        fileTask = nil
-        fileRequestID = nil
-        activeFileURL = nil
-        fileQueue.removeAll()
-        pendingFileStatuses.removeAll()
+        activeFile = nil
+        fileQueue = []
+        fileDone = false
         refreshHUD()
-        filePill.cancel()
-        NSSound(named: NSSound.Name("Blow"))?.play()
+        play("Blow")
     }
 
-    // MARK: - Actions
+    // MARK: - Helpers
 
-    @objc private func openSetup() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    private func play(_ sound: String) { NSSound(named: sound)?.play() }
+
+    private func showConfig() { NSWorkspace.shared.activateFileViewerSelecting([AppConfig.configURL()]) }
+
+    private func openPrivacySettings(_ pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")!)
     }
 
-    @objc private func showAbout() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Transcribe \(Updater.currentVersion)"
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
-    private func presentAlert(title: String, message: String,
-                              actionTitle: String? = nil, action: (() -> Void)? = nil) {
+    private func presentAlert(_ title: String, _ message: String, button: String? = nil, action: () -> Void = {}) {
         // Accessory apps are never frontmost on their own: without this the
         // alert opens behind whatever the user is typing into.
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
-        if let actionTitle, let action {
-            alert.addButton(withTitle: actionTitle)
-            alert.addButton(withTitle: "Later")
-            if alert.runModal() == .alertFirstButtonReturn { action() }
-        } else {
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
-        }
-    }
-
-    // MARK: - Helpers
-
-    static func templateImage(_ symbol: String) -> NSImage? {
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)
-        image?.isTemplate = true
-        return image
-    }
-}
-
-extension AppDelegate: NSMenuDelegate {
-    func menuWillOpen(_ menu: NSMenu) {
-        refreshSetupState()
-        refreshLanguageMenu()
+        alert.addButton(withTitle: button ?? "OK")
+        if button != nil { alert.addButton(withTitle: "Later") }
+        if alert.runModal() == .alertFirstButtonReturn { action() }
     }
 }

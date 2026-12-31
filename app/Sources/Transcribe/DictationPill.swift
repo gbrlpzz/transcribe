@@ -1,50 +1,16 @@
 import AppKit
 import QuartzCore
 
-/// Floating "audio pill" anchored below the menu bar / notch while dictating.
-///
-/// Regola-grade HUD crafted following Apple Human Interface Guidelines:
-/// - Liquid Dynamic Island morphology: fluid state transitions and continuous spring resizing.
-/// - Interactive Tap-to-Cancel: click or tap the HUD to discard dictation immediately.
-/// - Calmed monochrome glass: dark vibrant backdrop, obsidian core, and specular hairline rim.
-/// - Notch-aware positioning: dead-centered under the hardware notch or menu bar.
-/// - Live waveform: multi-band sound-reactive capsule bars with fast attack /
-///   smooth decay ballistics that rest flat whenever the input is silent.
-/// - Crisp typography: SF Pro Medium text paired with semantic SF Symbols.
+/// Floating capsule below the notch / menu bar while something runs: live
+/// waveform, spinner, check mark. Click it to cancel.
 final class DictationPill: NSPanel {
     enum PillState: Equatable {
-        /// Live waveform with pulsing beacon.
         case recording
-        /// Spinner; carries a file name when transcribing a dropped file.
+        /// Spinner; carries a file name when transcribing a file.
         case transcribing(fileName: String?)
-        /// Transient status flash that auto-dismisses.
-        case flash(Flash)
-        /// User-initiated cancel: quick upward glide into the notch aperture.
-        case cancelled
-        /// Fully hidden.
+        /// Check marks; they dismiss themselves.
+        case success, fileSuccess
         case hidden
-
-        struct Flash: Equatable {
-            enum Kind {
-                case success       // dictation transcribed
-                case fileSuccess   // file job finished
-                case empty         // nothing heard
-                case failure       // error with message
-            }
-
-            let kind: Kind
-            let message: String
-        }
-
-        // Convenience constructors preserving the historical call-site
-        // vocabulary. The old result/fileResult payloads were never read by
-        // show() and are gone.
-        static var success: PillState { .flash(Flash(kind: .success, message: "")) }
-        static var fileSuccess: PillState { .flash(Flash(kind: .fileSuccess, message: "")) }
-        static var empty: PillState { .flash(Flash(kind: .empty, message: "")) }
-        static func error(_ message: String) -> PillState {
-            .flash(Flash(kind: .failure, message: message))
-        }
     }
 
     private static let pillHeight: CGFloat = 34
@@ -54,7 +20,7 @@ final class DictationPill: NSPanel {
     // clipped by the borderless panel's rectangular backing surface.
     private static let shadowPadding: CGFloat = 18
 
-    var onCancel: ((PillState) -> Void)?
+    var onCancel: (() -> Void)?
     var onHidden: (() -> Void)?
 
     private var currentState: PillState = .hidden
@@ -99,9 +65,7 @@ final class DictationPill: NSPanel {
         isReleasedWhenClosed = false
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        ignoresMouseEvents = false
         contentView = PillRootView(frame: .zero)
-        acceptsMouseMovedEvents = true
         configureUI()
     }
 
@@ -159,12 +123,9 @@ final class DictationPill: NSPanel {
         container.layer?.shadowRadius = 10
         container.layer?.shadowOffset = CGSize(width: 0, height: -4)
         container.onPillClick = { [weak self] in
-            guard let self else { return }
-            switch self.currentState {
-            case .recording, .transcribing:
-                self.onCancel?(self.currentState)
-            case .flash, .cancelled, .hidden:
-                break
+            switch self?.currentState {
+            case .recording, .transcribing: self?.onCancel?()
+            default: break
             }
         }
         if let root = root as? PillRootView {
@@ -274,6 +235,7 @@ final class DictationPill: NSPanel {
         configureStack(statusStack, spacing: 6, alpha: 0)
         statusIcon.translatesAutoresizingMaskIntoConstraints = false
         statusIcon.imageScaling = .scaleProportionallyDown
+        statusIcon.image = Self.symbol("checkmark.circle.fill", tint: .systemGreen)
         styleStatusLabel(statusLabel, textColor: .white)
 
         statusStack.addArrangedSubview(statusIcon)
@@ -331,56 +293,33 @@ final class DictationPill: NSPanel {
 
     // MARK: - State Management & Liquid Transitions
 
-    /// One row of the per-state configuration table. Everything show() does is
-    /// a pure function of this struct plus the compact/circle presentation
-    /// flags, so every state stays visually consistent by construction.
+    /// Everything show() does is a pure function of this row plus the
+    /// compact/circle presentation flags.
     private struct StateConfig {
-        enum ActiveStack { case recording, transcribing, status }
-
-        let stack: ActiveStack
-        /// SF Symbol + tint for the status stack (nil for non-status states).
-        let icon: (name: String, tint: NSColor)?
-        let label: String
-        let tooltip: String?
-        /// Non-nil flashes auto-dismiss after this delay.
-        let autoDismissAfter: TimeInterval?
-        /// Live-dictation vocabulary: honor compactMode for insets and medium
-        /// width. File jobs always render full-size insets and width.
-        let liveSizing: Bool
+        let stack: NSStackView
+        var label = ""
+        var tooltip: String?
+        var dismisses = false
+        /// Live dictation honors compactMode for insets and medium width. File
+        /// jobs always render full-size insets and width.
+        var liveSizing = true
     }
 
     private func config(for state: PillState) -> StateConfig? {
         switch state {
         case .recording:
-            return StateConfig(stack: .recording, icon: nil, label: "",
-                               tooltip: "Click to cancel dictation (or press Esc)",
-                               autoDismissAfter: nil, liveSizing: true)
+            StateConfig(stack: recordingStack, tooltip: "Click to cancel dictation (or press Esc)")
         case .transcribing(let fileName):
-            return StateConfig(stack: .transcribing, icon: nil,
-                               label: "Transcribing…",
-                               tooltip: fileName.map { "Click to cancel file transcription: \($0)" }
-                                   ?? "Click to cancel transcription (or press Esc)",
-                               autoDismissAfter: nil, liveSizing: fileName == nil)
-        case .flash(let flash):
-            let icon: (name: String, tint: NSColor)
-            let label: String
-            switch flash.kind {
-            case .success:
-                icon = ("checkmark.circle.fill", .systemGreen); label = "Transcribed"
-            case .fileSuccess:
-                icon = ("checkmark.circle.fill", .systemGreen); label = "File transcribed"
-            case .empty:
-                icon = ("mic.slash.fill", NSColor(white: 0.65, alpha: 1.0)); label = "Nothing Heard"
-            case .failure:
-                icon = ("exclamationmark.circle.fill", .systemOrange)
-                label = flash.message.isEmpty ? "Failed" : flash.message
-            }
-            let delay: TimeInterval? = [.success: 1.6, .fileSuccess: 1.6,
-                                        .empty: 1.5, .failure: 2.0][flash.kind]
-            return StateConfig(stack: .status, icon: icon, label: label, tooltip: nil,
-                               autoDismissAfter: delay, liveSizing: flash.kind != .fileSuccess)
-        case .cancelled, .hidden:
-            return nil
+            StateConfig(stack: transcribingStack,
+                        tooltip: fileName.map { "Click to cancel file transcription: \($0)" }
+                            ?? "Click to cancel transcription (or press Esc)",
+                        liveSizing: fileName == nil)
+        case .success:
+            StateConfig(stack: statusStack, label: "Transcribed", dismisses: true)
+        case .fileSuccess:
+            StateConfig(stack: statusStack, label: "File transcribed", dismisses: true, liveSizing: false)
+        case .hidden:
+            nil
         }
     }
 
@@ -393,13 +332,7 @@ final class DictationPill: NSPanel {
             let previousState = currentState
             currentState = state
 
-            guard let config = config(for: state) else {
-                // Cancel glides away briskly; a timed-out flash eases out gently.
-                glideAway(duration: state == .cancelled ? 0.20 : 0.26,
-                          scale: state == .cancelled ? 0.88 : 0.94,
-                          lift: state == .cancelled ? 8 : 4)
-                return
-            }
+            guard let config = config(for: state) else { return glideAway() }
             apply(config, isNewAppearance: previousState == .hidden)
         }
     }
@@ -413,33 +346,17 @@ final class DictationPill: NSPanel {
         let edge: CGFloat = config.liveSizing && compactMode ? 12 : 16
         let padded = NSEdgeInsets(top: 0, left: edge, bottom: 0, right: edge)
         recordingStack.edgeInsets = padded
-        transcribingStack.edgeInsets = circleMode && config.stack != .transcribing
+        transcribingStack.edgeInsets = circleMode && config.stack !== transcribingStack
             ? NSEdgeInsets() : padded
-        statusStack.edgeInsets = circleMode && config.stack != .status
+        statusStack.edgeInsets = circleMode && config.stack !== statusStack
             ? NSEdgeInsets() : padded
         statusLabel.isHidden = circleMode
         transcribingLabel.isHidden = circleMode
         waveformWidthConstraint.constant = compactMode ? 64 : 82
 
-        switch config.stack {
-        case .recording:
-            recordingDot.startPulsing()
-            waveform.start()
-            activityIndicator.stopAnimation(nil)
-        case .transcribing:
-            transcribingLabel.stringValue = config.label
-            recordingDot.stopPulsing()
-            waveform.stop()
-            activityIndicator.startAnimation(nil)
-        case .status:
-            statusIcon.image = config.icon.flatMap { Self.symbol($0.name, tint: $0.tint) }
-            statusLabel.stringValue = config.label
-            recordingDot.stopPulsing()
-            waveform.stop()
-            activityIndicator.stopAnimation(nil)
-        }
+        animate(config.stack)
+        if config.dismisses { statusLabel.stringValue = config.label }
 
-        let active = stacks[config.stack]!
         // One capsule width for the three live states (recording, live
         // transcribing, success): all size to the recording stack, so state
         // changes never resize the pill. File states keep content fitting.
@@ -447,20 +364,22 @@ final class DictationPill: NSPanel {
             : (config.liveSizing
                 ? (compactMode ? Self.mediumWidth
                     : max(Self.minWidth, recordingStack.fittingSize.width + 4))
-                : max(Self.minWidth, active.fittingSize.width + 4))
-        transition(toWidth: width,
-                   activeView: active,
-                   inactiveViews: stacks.values.filter { $0 !== active },
-                   isNewAppearance: isNewAppearance)
-
-        if let delay = config.autoDismissAfter {
-            scheduleDismiss(after: delay)
-        }
+                : max(Self.minWidth, config.stack.fittingSize.width + 4))
+        transition(toWidth: width, activeView: config.stack, isNewAppearance: isNewAppearance)
+        if config.dismisses { scheduleDismiss(after: 1.6) }
     }
 
-    /// The three state container stacks, keyed for generic state application.
-    private var stacks: [StateConfig.ActiveStack: NSView] {
-        [.recording: recordingStack, .transcribing: transcribingStack, .status: statusStack]
+    /// Run the animations of the stack on show, and only those.
+    private func animate(_ stack: NSStackView?) {
+        if stack === recordingStack {
+            recordingDot.startPulsing()
+            waveform.start()
+        } else {
+            recordingDot.stopPulsing()
+            waveform.stop()
+        }
+        if stack === transcribingStack { activityIndicator.startAnimation(nil) }
+        else { activityIndicator.stopAnimation(nil) }
     }
 
     /// The waveform pulls its level from this provider on every animation tick,
@@ -470,14 +389,8 @@ final class DictationPill: NSPanel {
         set { waveform.levelProvider = newValue }
     }
 
-    func cancel() {
-        show(.cancelled)
-    }
-
-    private func transition(toWidth width: CGFloat,
-                            activeView: NSView,
-                            inactiveViews: [NSView],
-                            isNewAppearance: Bool) {
+    private func transition(toWidth width: CGFloat, activeView: NSView, isNewAppearance: Bool) {
+        let inactiveViews: [NSView] = [recordingStack, transcribingStack, statusStack].filter { $0 !== activeView }
         guard let rect = targetRect(forWidth: width) else { return }
 
         if isNewAppearance {
@@ -524,20 +437,16 @@ final class DictationPill: NSPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Shared dismissal animation. A user cancel glides up quicker and tighter;
-    /// a timed-out flash eases out more gently.
-    private func glideAway(duration: TimeInterval, scale: CGFloat, lift: CGFloat) {
-        recordingDot.stopPulsing()
-        waveform.stop()
-        activityIndicator.stopAnimation(nil)
+    private func glideAway() {
+        animate(nil)
         container.toolTip = nil
 
         // Swift upward glide into the notch aperture
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = duration
+            ctx.duration = 0.26
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             animator().alphaValue = 0
-            container.layer?.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale).translatedBy(x: 0, y: lift))
+            container.layer?.setAffineTransform(CGAffineTransform(scaleX: 0.94, y: 0.94).translatedBy(x: 0, y: 4))
         }, completionHandler: { [weak self] in
             guard let self else { return }
             self.orderOut(nil)
@@ -547,7 +456,7 @@ final class DictationPill: NSPanel {
         })
     }
 
-    static func symbol(_ name: String, tint: NSColor) -> NSImage? {
+    private static func symbol(_ name: String, tint: NSColor) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(cfg) else { return nil }
@@ -581,16 +490,6 @@ final class PillRootView: NSView {
 final class PillContainerView: NSView {
     var onPillClick: (() -> Void)?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        wantsLayer = true
-    }
-
     override func layout() {
         super.layout()
         guard bounds.width > 0, bounds.height > 0 else { return }
@@ -601,18 +500,6 @@ final class PillContainerView: NSView {
                                     cornerWidth: bounds.height / 2,
                                     cornerHeight: bounds.height / 2,
                                     transform: nil)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas {
-            removeTrackingArea(area)
-        }
-        let area = NSTrackingArea(rect: bounds,
-                                  options: [.mouseEnteredAndExited, .activeAlways],
-                                  owner: self,
-                                  userInfo: nil)
-        addTrackingArea(area)
     }
 
     override func resetCursorRects() {
@@ -636,19 +523,10 @@ final class RecordingDotView: NSView {
     private let dotLayer = CALayer()
     private let haloLayer = CALayer()
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init() {
+        super.init(frame: .zero)
         wantsLayer = true
-        setupDot()
-    }
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        wantsLayer = true
-        setupDot()
-    }
-
-    private func setupDot() {
         // Soft glowing halo
         haloLayer.backgroundColor = NSColor.systemRed.withAlphaComponent(0.3).cgColor
         haloLayer.cornerRadius = 4.0
@@ -661,6 +539,8 @@ final class RecordingDotView: NSView {
         layer?.addSublayer(dotLayer)
     }
 
+    required init?(coder: NSCoder) { nil }
+
     override func layout() {
         super.layout()
         dotLayer.frame = CGRect(x: (bounds.width - 7) / 2, y: (bounds.height - 7) / 2, width: 7, height: 7)
@@ -670,23 +550,18 @@ final class RecordingDotView: NSView {
     func startPulsing() {
         if dotLayer.animation(forKey: "breathe") != nil { return }
 
-        let pulse = CABasicAnimation(keyPath: "opacity")
-        pulse.fromValue = 0.70
-        pulse.toValue = 1.0
-        pulse.duration = 0.85
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        dotLayer.add(pulse, forKey: "breathe")
-
-        let haloPulse = CABasicAnimation(keyPath: "opacity")
-        haloPulse.fromValue = 0.15
-        haloPulse.toValue = 0.60
-        haloPulse.duration = 0.85
-        haloPulse.autoreverses = true
-        haloPulse.repeatCount = .infinity
-        haloPulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        haloLayer.add(haloPulse, forKey: "halo")
+        func pulse(from low: Float, to high: Float) -> CABasicAnimation {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = low
+            pulse.toValue = high
+            pulse.duration = 0.85
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            return pulse
+        }
+        dotLayer.add(pulse(from: 0.70, to: 1.0), forKey: "breathe")
+        haloLayer.add(pulse(from: 0.15, to: 0.60), forKey: "halo")
     }
 
     func stopPulsing() {
@@ -714,18 +589,6 @@ final class WaveformView: NSView {
 
     private let barCount = 19
     private let centerIndex = 9
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-    }
-
-    deinit {
-        stop()
-    }
 
     func start() {
         guard timer == nil else { return }
@@ -767,8 +630,6 @@ final class WaveformView: NSView {
         smoothedLevel = 0
         isResting = false
     }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 82, height: 20) }
 
     override func draw(_ dirtyRect: NSRect) {
         let barW: CGFloat = 2.0

@@ -206,19 +206,10 @@ public final class LocaleManager {
             try await request.downloadAndInstall()
         }
         defer { handle.cancel() }
-        do {
-            try await watch(key, handle: handle, request: request, finished: finished)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let e as LocaleManagerError {
-            throw e
-        }
+        try await watch(key, handle: handle, request: request, finished: finished)
         // Post-install functional probe BEFORE marking installed (design §5.3;
         // np-G4: inventory flags alone never gate).
-        if await probeAndCache(key) {
-        } else {
-            throw LocaleManagerError.notAvailableAfterInstall
-        }
+        guard await probeAndCache(key) else { throw LocaleManagerError.notAvailableAfterInstall }
     }
 
     /// Polls install progress; any change resets the stall clock and emits a
@@ -305,16 +296,6 @@ public final class LocaleManager {
             case .timeout: return .installTimedOut                             // 12
             case .cannotAllocateUnsupportedLocale: return .unsupportedLocale   // 15
             case .insufficientResources: return .insufficientResources         // 16
-            default: break
-            }
-        }
-        if let sf = error as? SFSpeechError {
-            switch sf.code {
-            case .assetLocaleNotAllocated: return .localeNotAllocated
-            case .tooManyAssetLocalesAllocated: return .allocationExhausted
-            case .timeout: return .installTimedOut
-            case .cannotAllocateUnsupportedLocale: return .unsupportedLocale
-            case .insufficientResources: return .insufficientResources
             default: break
             }
         }

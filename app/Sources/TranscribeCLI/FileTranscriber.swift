@@ -118,7 +118,7 @@ public enum FileTranscriber {
             if !composed.text.isEmpty { (text, languages) = composed }
         }
         let ms = Int(Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6)
-        return Output(text: text, language: languages.joined(separator: ","), elapsedMs: ms)
+        return Output(text: text.trimmingCharacters(in: .whitespacesAndNewlines), language: languages.joined(separator: ","), elapsedMs: ms)
     }
 }
 

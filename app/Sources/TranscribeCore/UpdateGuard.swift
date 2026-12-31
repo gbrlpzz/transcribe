@@ -16,7 +16,7 @@ public enum UpdateGuard {
     }
 
     /// Returns once nothing is running.
-    @MainActor public static func idle(poll: Duration = .seconds(2), isBusy: () -> Bool) async {
+    @MainActor public static func idle(poll: Duration = .seconds(2), isBusy: @MainActor () -> Bool) async {
         while isBusy() { try? await Task.sleep(for: poll) }
     }
 }

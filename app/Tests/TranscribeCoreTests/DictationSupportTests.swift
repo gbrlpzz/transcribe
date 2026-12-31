@@ -204,3 +204,11 @@ enum DictationSupportTests {
         ]
     }
 }
+
+extension LaneMerge {
+    /// Every lane transcribed the same audio in its own language. Returns the
+    /// best path through them as time-ordered segments, each from one lane.
+    public static func segments(_ lanes: [[SpokenWord]]) -> [Segment] {
+        cut(lanes, along: path(lanes))
+    }
+}
