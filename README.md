@@ -1,7 +1,10 @@
 # Transcribe
 
-Dictation and file transcription for macOS 26, on Apple's on-device speech
-stack. 529,840 bytes. No models, no Python, no ffmpeg, no server.
+Dictation for you, transcription for your agents. A menu-bar app for macOS 26
+on Apple's on-device speech stack, and a command Claude and other agents can
+call. 529,840 bytes. No models, no Python, no ffmpeg, no server, no API key.
+
+    curl -fsSL https://raw.githubusercontent.com/gbrlpzz/transcribe/main/install.sh | bash
 
 Measured on an M4, warm: text is ready about 55 ms after you stop; the paste
 follows a fixed 120 ms later, a wait some apps need to accept it. A 4-minute file transcribes in 4,200 ms — RTF 0.0176×.
@@ -30,14 +33,25 @@ follows a fixed 120 ms later, a wait some apps need to accept it. A 4-minute fil
 
 ## Install
 
-Unzip, drag `Transcribe.app` to /Applications. Apple Silicon, macOS 26+.
-Releases: https://github.com/gbrlpzz/transcribe/releases
+The line at the top installs three things: the app, the `transcribe` command
+in `~/.local/bin`, and the skill for Claude (`~/.claude/skills`) and other
+agents (`~/.agents/skills`). Or paste it to your agent and let it do it. The
+app updates itself, and the command and skill with it.
 
-## CLI
+By hand: unzip a [release](https://github.com/gbrlpzz/transcribe/releases) and
+drag `Transcribe.app` to /Applications. The app is self-signed, so macOS asks
+you to allow it once under System Settings › Privacy & Security. Then, for
+Claude:
 
-The app binary is the CLI — one command:
+    ln -s /Applications/Transcribe.app/Contents/Resources/skill ~/.claude/skills/transcribe
 
-    sudo ln -sf /Applications/Transcribe.app/Contents/MacOS/Transcribe /usr/local/bin/transcribe
+Apple Silicon, macOS 26+.
+
+## Agents
+
+Ask: *“transcribe interview.m4a and list the decisions.”* The skill tells the
+agent how. The audio stays on the Mac; the text goes wherever your agent runs.
+Any agent that can run a command can use it without the skill:
 
     transcribe notes.m4a --json
     # {"file","text","language","elapsed_ms","md_path"}

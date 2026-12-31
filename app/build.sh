@@ -13,8 +13,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp .build/release/Transcribe "$APP/Contents/MacOS/Transcribe"
 # NOTE: no in-bundle "transcribe" alias - APFS is case-insensitive and the
-# lowercase name collides with "Transcribe". The CLI activates by linking the
-# bundle binary onto PATH (scripts/install-skill.sh does this).
+# lowercase name collides with "Transcribe". It sits in Resources/skill
+# instead, next to the agent skill that calls it.
+mkdir "$APP/Contents/Resources/skill"
+cp ../skill/transcribe/SKILL.md "$APP/Contents/Resources/skill/"
+ln -s ../../MacOS/Transcribe "$APP/Contents/Resources/skill/transcribe"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 if [[ -f Resources/AppIcon.icns ]]; then
     cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"

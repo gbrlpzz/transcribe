@@ -1,27 +1,29 @@
 ---
 name: transcribe
 description: >
-  Local file transcription on a Mac using Transcribe (native Apple speech,
-  macOS 26+). Transcribe audio files to text or Markdown — fully on-device,
-  no cloud, no server.
+  Transcribe audio files (voice memos, meetings, interviews, podcasts) to text
+  or Markdown on this Mac. Use whenever the user asks to transcribe a
+  recording or wants to know what is said in one. On-device through
+  Transcribe.app (macOS 26+): no cloud, no API key, no upload.
 ---
 
 # Transcribe — local file transcription
 
-Transcribe audio files on this Mac with the `transcribe` CLI. All speech
-processing runs on-device through Apple's native speech stack (macOS 26+).
-No server, no port, no cloud calls.
+Everything runs on Apple's on-device speech stack. No server, no port, no
+cloud calls.
 
-## Setup
-
-The CLI is the app binary itself, invoked under the name `transcribe`:
+The command comes with the app. If `transcribe` is not on PATH, this always
+works:
 
 ```bash
-sudo ln -sf /Applications/Transcribe.app/Contents/MacOS/Transcribe /usr/local/bin/transcribe
+/Applications/Transcribe.app/Contents/Resources/skill/transcribe recording.m4a
 ```
 
-(The link name must be exactly lowercase `transcribe` — that is what selects
-CLI mode inside the single app binary. Any directory on `PATH` works.)
+If the app is missing, offer the user the installer (app, command, skill):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gbrlpzz/transcribe/main/install.sh | bash
+```
 
 macOS downloads the voice assets of a language on its first use.
 
