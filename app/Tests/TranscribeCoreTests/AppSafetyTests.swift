@@ -1,3 +1,4 @@
+import AVFoundation
 import Carbon
 import Foundation
 import TranscribeCore
@@ -30,10 +31,39 @@ enum AppSafetyTests {
         try require(KeyCombo.parse("ctrl+é") == nil && KeyCombo.parse("ctrl+[") == nil && KeyCombo.parse("ctrl") == nil)
     }
 
+    // MARK: Dictation session
+
+    /// A microphone under the test's control.
+    final class FakeMicrophone: DictationAudioSource, @unchecked Sendable {
+        var unavailable = false
+        var starts = 0, stops = 0
+        let rawFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
+        func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+            starts += 1
+            if unavailable { throw DictationError.microphoneUnavailable }
+        }
+        func stop() { stops += 1 }
+    }
+
+    @MainActor static func failedStartLeavesTheEngineReadyForTheNext() throws {
+        let microphone = FakeMicrophone()
+        let engine = SpeechDictationEngine(audioSource: microphone)
+        microphone.unavailable = true
+        do { try engine.start(localeSetting: "en-US"); throw fail("start must report the missing microphone") }
+        catch DictationError.microphoneUnavailable {}
+        try require(!engine.isActive, "a session that never started is not active")
+        try requireEqual(microphone.stops, 1, "a half-started source is released")
+        microphone.unavailable = false
+        try engine.start(localeSetting: "en-US")
+        try requireEqual(microphone.starts, 2, "the next dictation opens the microphone")
+        engine.cancel()
+    }
+
     static var allTests: [(String, TestCase)] {
         [
             ("everyLetterAndDigitMapsToItsOwnKey", everyLetterAndDigitMapsToItsOwnKey),
             ("hotkeyParsesModifiersAndRejectsUnknownKeys", hotkeyParsesModifiersAndRejectsUnknownKeys),
+            ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
         ]
     }
 }

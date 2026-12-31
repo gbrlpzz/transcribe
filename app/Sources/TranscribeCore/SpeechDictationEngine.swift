@@ -363,7 +363,13 @@ public final class SpeechDictationEngine {
         startedAt = now()
         signposter.emitEvent("dictation.begin")
         let ingest = self.ingest
-        try source.start { buffer in ingest.deliver(buffer) }
+        do {
+            try source.start { buffer in ingest.deliver(buffer) }
+        } catch {
+            source.stop()
+            cleanup()   // or the next start() would return early, recording nothing
+            throw error
+        }
         let setting = localeSetting
         setupTask = Task { [weak self] in
             await self?.setupAndAnalyze(localeSetting: setting)
