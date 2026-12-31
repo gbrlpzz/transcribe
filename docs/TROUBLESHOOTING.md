@@ -43,7 +43,7 @@ as it should appear. It applies from the next dictation. Only near-misses are fi
 ("Kubernitz" → "Kubernetes"): if the recognizer writes something that looks nothing like
 the name, there is nothing to match.
 
-## A dropped file produces nothing
+## A file produces no transcript
 
 File jobs fail quietly: no `.md` appears and the pill just goes away. The reason is in the
 log (`log show --last 5m --predicate 'process == "Transcribe"'`), or run the same file through

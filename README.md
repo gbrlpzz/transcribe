@@ -3,8 +3,8 @@
 Dictation and file transcription for macOS 26, on Apple's on-device speech
 stack. 529,840 bytes. No models, no Python, no ffmpeg, no server.
 
-Measured on an M4, warm: paste fires 58–105 ms after key-up (p50 58 ms). A
-4-minute file transcribes in 4,200 ms — RTF 0.0176×.
+Measured on an M4, warm: text is ready about 55 ms after you stop; the paste
+follows a fixed 120 ms later, a wait some apps need to accept it. A 4-minute file transcribes in 4,200 ms — RTF 0.0176×.
 
 ## Use
 
@@ -12,8 +12,9 @@ Measured on an M4, warm: paste fires 58–105 ms after key-up (p50 58 ms). A
   app. The capsule pill rides below the notch — a live waveform while you
   speak, "Transcribing…" while it thinks, a green check when done. Click or
   Esc cancels.
-- Drop a WAV/AIFF/CAF/M4A on the menu-bar mic (or Finder Quick Action): a
-  `<file>.md` transcript appears beside it.
+- Right-click a WAV/AIFF/CAF/M4A/MP3 in Finder › Quick Actions › Transcribe
+  (`make quick-action-install`), or use the CLI: a `<file>.md` transcript
+  appears beside it.
 - **Language** menu: Auto, or any language this Mac's speech stack offers.
   Auto listens for your first three macOS languages at once (System
   Settings › General › Language & Region) and writes down whichever is
