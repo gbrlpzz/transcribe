@@ -3,12 +3,18 @@
 
 Gabriele answers agents through GitHub issues, which reach him as cards on his phone. Do not leave a question for him in a chat, a file or a commit message only.
 
-**When you start, and again before you stop**, list the open issues in this repository labelled `decided`. Each holds his answer in the newest comment that starts with `**Decision**`. Act on it, comment with what you did and the commit, then close the issue. If the answer is a note that asks for a change, make the change, and if you still need a yes, edit the issue and swap `decided` back to `decision`.
+**When you start, and again before you stop**, list the open issues in this repository labelled `decided`. Each holds his answer in the newest comment that starts with `**Decision**`. Act on it, comment with what you did and the commit, then close the issue. If the answer is a note that asks for a change, make the change, and if you still need a yes, edit the issue and swap `decided` back to `decision`. If he asks for more context, rewrite the card from what he would need to remember, not by adding length, and swap the label back.
 
 **Open an issue labelled `decision`** only when you cannot settle something yourself: a choice of taste or direction, anything that cannot be undone, money, anything published or sent outside, or a rule here that says to ask him. Decide everything else and say what you decided in the commit. Check first that the question is not already open.
 
-- Title: the question itself, answerable without opening anything else, under 80 characters.
-- Body: at most 60 words of context, then `**Recommended**` with your choice and the reason.
+He sees many of these from many projects, days after he last thought about them. He knows each project in general and remembers none of the detail. A card must bring it back in ten seconds, without opening anything.
+
+- Title: the question itself, under 80 characters.
+- Body: these three short paragraphs, at most 100 words together, in this order.
+  - `**Recall**` What this part of the project is for, where it stands, and what he last said or decided about it, with the date if there is one.
+  - `**At stake**` What each answer changes for the result, what it costs, and whether it can be undone.
+  - `**Recommended**` Your choice and the one reason that decides it.
+- Name things by what they do. No file names, code names, commit or issue numbers, or abbreviations he would have to look up. Give the actual figures. Never write "as discussed" or "the issue above". Read the card once as someone who has not opened this repository for two weeks, and fix what he could not follow.
 - He answers Yes or No by default. For other answers add `### Options` with 2 to 5 short list items, your recommendation first. Use the single item `- open` when he has to write the answer.
 - Optional: `### Preview` with one https link, and `### Details` for anything longer.
 - Add the label `big-screen` as well if he can only judge it on a laptop. Those do not notify him.
