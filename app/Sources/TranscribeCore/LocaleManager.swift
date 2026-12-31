@@ -44,14 +44,20 @@ public final class LocaleManager {
 
     /// App-start hook: reserve the Auto languages (one slot each, three at
     /// most) and fill the probe cache so the menu reflects readiness
-    /// immediately. Never throws — capability problems surface as
+    /// immediately. macOS keeps an app's reservations for good and allows five,
+    /// so give back those that are neither Auto's nor `pinned`: older versions
+    /// left some that shut the missing language out. Never throws — capability problems surface as
     /// events/cache state, not crashes.
-    public func bootstrap() async {
+    public func bootstrap(keeping pinned: [String?] = []) async {
         guard SpeechTranscriber.isAvailable else { return }
         let supported = await service.supportedLocales()
         guard !supported.isEmpty else { return }
         let primaries = Self.autoLocales(preferred: preferred, supported: supported)
         let alreadyReserved = await service.reservedLocales()
+        let wanted = Set(primaries.map(Self.bcp47) + pinned.compactMap { $0.map { Self.bcp47(Locale(identifier: $0)) } })
+        for old in alreadyReserved where !wanted.contains(Self.bcp47(old)) {
+            await service.release(old)
+        }
         for p in primaries where Self.contains(alreadyReserved, p) {
             adopt(p)  // survive relaunches without wasting budget slots
         }
@@ -76,7 +82,9 @@ public final class LocaleManager {
     public func installMissingAutoLocales() async {
         let supported = await service.supportedLocales()
         for locale in Self.autoLocales(preferred: preferred, supported: supported) where !isReady(locale) {
-            try? await ensureInstalled(locale)
+            do { try await ensureInstalled(locale) } catch {
+                NSLog("Transcribe: %@ not installed: %@", Self.bcp47(locale), String(describing: error))
+            }
         }
     }
 

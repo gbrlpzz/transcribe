@@ -169,7 +169,7 @@ public enum TranscribeCLI {
     /// Readiness gate with silent auto-install: probe cache → ensureInstalled
     /// → ready, else exit 4 with guidance.
     private static func gateLocale(_ lm: LocaleManager, _ locale: Locale) async throws {
-        await lm.bootstrap()
+        await lm.bootstrap(keeping: [locale.identifier, AppConfig.load().locale])
         if lm.isReady(locale) { return }
         if !(await lm.refreshReadiness(locale)) {
             do {

@@ -363,6 +363,33 @@ enum LocaleManagerTests {
         try require(m.isReady(de) && !m.isReady(en) && !m.isReady(it), "readiness is per locale")
     }
 
+    /// Older versions reserved languages this one never asks for, and macOS
+    /// keeps them: five in all, so the next one was refused at every launch.
+    static func bootstrapFreesReservationsNobodyNeeds() async throws {
+        let itCH = Locale(identifier: "it_CH"), enCA = Locale(identifier: "en_CA")
+        func freed(keeping pinned: String?) async throws -> (FakeService, LocaleManager) {
+            let svc = FakeService(supported: [en, de, it, es, itCH, enCA])
+            svc.reserveThrowTooMany = true
+            for old in [es, de, en, enCA, it] { _ = try await svc.reserve(old) }
+            let m = LocaleManager(service: svc, stallTimeout: 0.3, pollInterval: 0.05, preferred: [en, de, itCH])
+            await m.bootstrap(keeping: [pinned])
+            return (svc, m)
+        }
+        func held(_ svc: FakeService) async -> [String] { await svc.reservedLocales().map(LocaleManager.bcp47).sorted() }
+
+        let (auto, m) = try await freed(keeping: nil)
+        try requireEqual(await held(auto), ["de-de", "en-us", "it-ch"])
+        let req = FakeRequest()
+        req.install = { auto.setProbe("it-ch", true); req.setProgress(1) }
+        auto.requests["it-ch"] = { req }
+        await m.installMissingAutoLocales()
+        try require(m.isReady(itCH), "the freed slot lets the missing language install")
+
+        // The language picked in the menu stays, however it is spelled.
+        let (pinned, _) = try await freed(keeping: "es-es")
+        try requireEqual(await held(pinned), ["de-de", "en-us", "es-es", "it-ch"])
+    }
+
     static func primaryLocalesEmptyWhenLanguageUnsupported() throws {
         let supported = ["en_US", "de_DE"].map { Locale(identifier: $0) }
         let got = LocaleManager.primaryLocales(system: Locale(identifier: "ja_JP"),
@@ -412,6 +439,7 @@ enum LocaleManagerTests {
             ("primaryLocalesFallBackToLanguageDefaultRegion", primaryLocalesFallBackToLanguageDefaultRegion),
             ("autoLocalesOnePerPreferredLanguageCapped", autoLocalesOnePerPreferredLanguageCapped),
             ("bootstrapReservesEveryAutoLocale", bootstrapReservesEveryAutoLocale),
+            ("bootstrapFreesReservationsNobodyNeeds", bootstrapFreesReservationsNobodyNeeds),
             ("primaryLocalesEmptyWhenLanguageUnsupported", primaryLocalesEmptyWhenLanguageUnsupported),
             ("live_enUS_deDE_functionalProbe", live_enUS_deDE_functionalProbe),
         ]

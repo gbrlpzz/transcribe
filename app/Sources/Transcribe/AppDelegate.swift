@@ -51,7 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
         setupHotKey()
         Task {
-            await localeManager.bootstrap()
+            await localeManager.bootstrap(keeping: [config.locale])
             await localeManager.installMissingAutoLocales()
         }
         // Silent unless updating, and never under a running job.
