@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? SMAppService.mainApp.register()
         nativeEngine = SpeechDictationEngine(localeManager: localeManager)
         nativeEngine.onFailure = { [weak self] message in self?.handleNativeFailure(message) }
+        nativeEngine.onInputLost = { [weak self] in self?.stopDictation() }   // keep what was said
         setupStatusItem()
         setupHotKey()
         setupPill()

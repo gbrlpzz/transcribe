@@ -38,8 +38,11 @@ enum AppSafetyTests {
         var unavailable = false
         var starts = 0, stops = 0
         let rawFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
-        func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+        var lose: (() -> Void)?
+        func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                   onLost: @escaping @Sendable () -> Void) throws {
             starts += 1
+            lose = onLost
             if unavailable { throw DictationError.microphoneUnavailable }
         }
         func stop() { stops += 1 }
@@ -57,6 +60,57 @@ enum AppSafetyTests {
         try engine.start(localeSetting: "en-US")
         try requireEqual(microphone.starts, 2, "the next dictation opens the microphone")
         engine.cancel()
+    }
+
+    @MainActor static func losingTheMicrophoneIsReported() async throws {
+        let microphone = FakeMicrophone()
+        let engine = SpeechDictationEngine(audioSource: microphone)
+        var lost = false
+        engine.onInputLost = { lost = true }
+        try engine.start(localeSetting: "en-US")
+        microphone.lose?()
+        for _ in 0..<100 where !lost { try await Task.sleep(for: .milliseconds(5)) }
+        try require(lost, "the app must hear about it")
+        engine.cancel()
+    }
+
+    /// Plays files one after the other, each in its own format — what the
+    /// pipeline sees when another microphone takes over.
+    final class SwitchingMicrophone: DictationAudioSource, @unchecked Sendable {
+        let files: [AVAudioFile]
+        init(_ files: [AVAudioFile]) { self.files = files }
+        var rawFormat: AVAudioFormat? { files[0].processingFormat }
+        func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                   onLost: @escaping @Sendable () -> Void) throws {
+            for file in files {
+                while let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096),
+                      (try? file.read(into: buffer)) != nil, buffer.frameLength > 0 { sink(buffer) }
+            }
+        }
+        func stop() {}
+    }
+
+    @MainActor static func live_dictationSurvivesAMicrophoneChange() async throws {
+        let service = SystemLocaleAssetService()
+        guard let english = await service.canonical(Locale(identifier: "en-US")),
+              await service.functionalProbe(english) else { throw TestSkipped("en-US assets absent") }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mic-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func speak(_ text: String, rate: Int) throws -> AVAudioFile {
+            let url = dir.appendingPathComponent("\(rate).wav")
+            let say = try Process.run(URL(fileURLWithPath: "/usr/bin/say"), arguments: [
+                "-v", "Samantha", "-o", url.path, "--data-format=LEI16@\(rate)", text])
+            say.waitUntilExit()
+            return try AVAudioFile(forReading: url)
+        }
+        let engine = SpeechDictationEngine(audioSource: SwitchingMicrophone([
+            try speak("The first microphone heard a yellow bicycle.", rate: 48_000),
+            try speak("The second microphone heard a purple elephant.", rate: 16_000),
+        ]))
+        try engine.start(localeSetting: "en-US")
+        let text = try await engine.finish().get().lowercased()
+        try require(text.contains("bicycle") && text.contains("elephant"), "both halves: \(text)")
     }
 
     // MARK: Updates
@@ -102,6 +156,8 @@ enum AppSafetyTests {
             ("everyLetterAndDigitMapsToItsOwnKey", everyLetterAndDigitMapsToItsOwnKey),
             ("hotkeyParsesModifiersAndRejectsUnknownKeys", hotkeyParsesModifiersAndRejectsUnknownKeys),
             ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
+            ("losingTheMicrophoneIsReported", losingTheMicrophoneIsReported),
+            ("live_dictationSurvivesAMicrophoneChange", live_dictationSurvivesAMicrophoneChange),
             ("updateMustBeIntactAndFromTheSameSigner", updateMustBeIntactAndFromTheSameSigner),
             ("updateWaitsUntilNothingIsRunning", updateWaitsUntilNothingIsRunning),
         ]

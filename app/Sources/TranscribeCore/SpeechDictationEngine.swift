@@ -34,15 +34,18 @@ import os
 public protocol DictationAudioSource: AnyObject, Sendable {
     /// Native input format this source delivers (set before/at start).
     var rawFormat: AVAudioFormat? { get }
-    /// Begin delivering buffers to `sink`. Called once per session.
-    func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws
+    /// Begin delivering buffers to `sink`. Called once per session. Buffers
+    /// may change format midway; `onLost` means no more are coming.
+    func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+               onLost: @escaping @Sendable () -> Void) throws
     /// Stop delivery. Idempotent, synchronous.
     func stop()
 }
 
 /// Hardware microphone tap for the native dictation lane.
 public final class MicrophoneTapSource: DictationAudioSource, @unchecked Sendable {
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
+    private var observer: (any NSObjectProtocol)?
     private let lock = NSLock()
     private var _level: Float = 0
     private var _rawFormat: AVAudioFormat?
@@ -52,7 +55,32 @@ public final class MicrophoneTapSource: DictationAudioSource, @unchecked Sendabl
     public var level: Float { lock.lock(); defer { lock.unlock() }; return _level }
     public var rawFormat: AVAudioFormat? { lock.lock(); defer { lock.unlock() }; return _rawFormat }
 
-    public func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+    public func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                      onLost: @escaping @Sendable () -> Void) throws {
+        try open(sink)
+        // The engine stops itself when the input device changes (AirPods
+        // connect, a USB microphone is unplugged): carry on with whichever
+        // is now the default, or say that there is none. Handled off the
+        // posting thread — releasing the engine inside its own callback deadlocks.
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.observer != nil, !self.audioEngine.isRunning else { return }
+                self.close()
+                self.audioEngine = AVAudioEngine()
+                do { try self.open(sink) } catch { self.stop(); onLost() }
+            }
+        }
+    }
+
+    public func stop() {
+        observer.map(NotificationCenter.default.removeObserver)
+        observer = nil
+        close()
+    }
+
+    private func open(_ sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
         let input = audioEngine.inputNode
         let hw = input.outputFormat(forBus: 0)
         guard hw.sampleRate > 0, hw.channelCount > 0 else {
@@ -67,7 +95,7 @@ public final class MicrophoneTapSource: DictationAudioSource, @unchecked Sendabl
         try audioEngine.start()
     }
 
-    public func stop() {
+    private func close() {
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
     }
@@ -108,7 +136,8 @@ public final class FileBufferSource: DictationAudioSource, @unchecked Sendable {
 
     public var rawFormat: AVAudioFormat? { lock.lock(); defer { lock.unlock() }; return _rawFormat }
 
-    public func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+    public func start(sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                      onLost: @escaping @Sendable () -> Void) throws {
         let file = try AVAudioFile(forReading: url)
         let fmt = file.processingFormat
         lock.lock(); _rawFormat = fmt; lock.unlock()
@@ -135,9 +164,11 @@ public final class FileBufferSource: DictationAudioSource, @unchecked Sendable {
 /// interleaved — feeding anything else trips a hard precondition, np-G7/ar §3.6)
 /// and pumps them into the analyzer input stream. Tap callbacks arrive on the
 /// audio render thread while binding/cleanup happen on MainActor, so every
-/// field sits behind one lock.
+/// field sits behind one lock — held while converting, which also keeps the
+/// backlog ahead of live audio.
 final class IngestPipeline: @unchecked Sendable {
     private let lock = NSLock()
+    private var target: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
     private var pendingRaw: [AVAudioPCMBuffer] = []
@@ -153,97 +184,66 @@ final class IngestPipeline: @unchecked Sendable {
               target.isInterleaved, okRate else {
             throw DictationError.unsupportedTargetFormat(target)
         }
-        lock.lock()
-        if rawFormat.sampleRate == target.sampleRate,
-           rawFormat.channelCount == target.channelCount,
-           rawFormat.commonFormat == target.commonFormat,
-           rawFormat.isInterleaved == target.isInterleaved {
-            converter = nil                    // already analyzer-shaped, np-G7
-        } else {
-            guard let conv = AVAudioConverter(from: rawFormat, to: target) else {
-                lock.unlock()
-                throw DictationError.converterUnavailable
-            }
-            converter = conv
+        guard rawFormat == target || AVAudioConverter(from: rawFormat, to: target) != nil else {
+            throw DictationError.converterUnavailable
         }
+        lock.lock(); defer { lock.unlock() }
+        self.target = target
         self.continuation = continuation
-        let backlog = pendingRaw
+        pendingRaw.forEach(convertAndYield)
         pendingRaw = []
-        lock.unlock()
-        backlog.forEach { convertAndYield($0) }
     }
 
     func deliver(_ raw: AVAudioPCMBuffer) {
-        lock.lock()
-        if continuation != nil { lock.unlock(); convertAndYield(raw); return }
-        pendingRaw.append(raw)
-        lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        if continuation == nil { pendingRaw.append(raw) } else { convertAndYield(raw) }
     }
 
     /// End-of-stream: flush converter tail, close the input sequence.
     func finishStream() {
-        lock.lock()
-        let cont = continuation
-        let conv = converter
-        lock.unlock()
-        if let conv, let cont {
-            guard let end = AVAudioPCMBuffer(pcmFormat: conv.outputFormat, frameCapacity: 8192) else { return }
-            var err: NSError?
-            _ = conv.convert(to: end, error: &err, withInputFrom: { _, status in
-                status.pointee = .endOfStream
-                return nil
-            })
-            if end.frameLength > 0 { cont.yield(AnalyzerInput(buffer: end)) }
-        }
-        cont?.finish()
+        lock.lock(); defer { lock.unlock() }
+        flushConverter()
+        continuation?.finish()
     }
 
     func reset() {
-        lock.lock()
-        converter = nil; continuation = nil; pendingRaw = []
-        lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        target = nil; converter = nil; continuation = nil; pendingRaw = []
     }
 
+    // Both run with the lock held.
+
     private func convertAndYield(_ raw: AVAudioPCMBuffer) {
-        lock.lock()
-        let conv = converter
-        let cont = continuation
-        lock.unlock()
-        if let conv {
-            let ratio = conv.outputFormat.sampleRate / conv.inputFormat.sampleRate
-            let cap = AVAudioFrameCount(Double(raw.frameLength) * ratio + 4096)
-            guard let out = AVAudioPCMBuffer(pcmFormat: conv.outputFormat, frameCapacity: cap) else { return }
-            // AVAudioPCMBuffer is not Sendable; the input block only ever runs
-            // synchronously inside convert(), so confinement via this box is sound.
-            final class BufferQueue: @unchecked Sendable {
-                private let q = NSLock()
-                private var items: [AVAudioPCMBuffer]
-                init(_ items: [AVAudioPCMBuffer]) { self.items = items }
-                func pop() -> AVAudioPCMBuffer? {
-                    q.lock(); defer { q.unlock() }
-                    return items.isEmpty ? nil : items.removeFirst()
-                }
-                func isEmpty() -> Bool { q.lock(); defer { q.unlock() }; return items.isEmpty }
-            }
-            let queue = BufferQueue([raw])
-            while true {
-                var err: NSError?
-                let status = conv.convert(to: out, error: &err, withInputFrom: { _, outStatus in
-                    if let next = queue.pop() {
-                        outStatus.pointee = .haveData
-                        return next
-                    }
-                    outStatus.pointee = .noDataNow
-                    return nil
-                })
-                if out.frameLength > 0, let cont { cont.yield(AnalyzerInput(buffer: out)) }
-                if status == .haveData && !queue.isEmpty() { continue }  // more output pending
-                if status == .endOfStream || status == .error || err != nil { break }
-                break   // .inputRanDry / nothing produced: wait for next tap buffer
-            }
-        } else if let cont {
-            cont.yield(AnalyzerInput(buffer: raw))   // already in target format: zero-copy path
+        guard let target else { return }
+        guard raw.format != target else {   // already in target format: zero-copy path
+            continuation?.yield(AnalyzerInput(buffer: raw))
+            return
         }
+        // First buffer, or another microphone took over in its own format.
+        if converter?.inputFormat != raw.format {
+            flushConverter()
+            converter = AVAudioConverter(from: raw.format, to: target)
+        }
+        let ratio = target.sampleRate / raw.format.sampleRate
+        convert(raw, capacity: AVAudioFrameCount(Double(raw.frameLength) * ratio) + 4096)
+    }
+
+    private func flushConverter() { convert(nil, capacity: 8192) }
+
+    /// One buffer through the converter; nil drains what it still holds.
+    private func convert(_ raw: AVAudioPCMBuffer?, capacity: AVAudioFrameCount) {
+        guard let converter,
+              let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+        // The input block only ever runs synchronously inside convert().
+        nonisolated(unsafe) var next = raw
+        let idle: AVAudioConverterInputStatus = raw == nil ? .endOfStream : .noDataNow
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            defer { next = nil }
+            status.pointee = next == nil ? idle : .haveData
+            return next
+        }
+        if out.frameLength > 0 { continuation?.yield(AnalyzerInput(buffer: out)) }
     }
 }
 
@@ -297,6 +297,9 @@ public final class SpeechDictationEngine {
     /// while finish() is awaited — that failure is finish()'s return value, and
     /// reporting it twice means two alerts.
     public var onFailure: ((String) -> Void)?
+    /// The microphone went away and no other took over. What was heard so far
+    /// is intact: finish() returns it.
+    public var onInputLost: (() -> Void)?
 
     /// HUD waveform level (thread-safe read through the source).
     public var levelProvider: () -> Float {
@@ -364,7 +367,9 @@ public final class SpeechDictationEngine {
         signposter.emitEvent("dictation.begin")
         let ingest = self.ingest
         do {
-            try source.start { buffer in ingest.deliver(buffer) }
+            try source.start(sink: { ingest.deliver($0) }, onLost: { [weak self] in
+                Task { @MainActor in self?.onInputLost?() }
+            })
         } catch {
             source.stop()
             cleanup()   // or the next start() would return early, recording nothing
