@@ -17,7 +17,8 @@ struct Runner {
             ("LocaleManagerTests", LocaleManagerTests.allTests),
             ("AppConfigTests", AppConfigTests.allTests),
             ("DictationSupportTests", DictationSupportTests.allTests),
-            ("CLITests", CLITests.allTests)
+            ("CLITests", CLITests.allTests),
+            ("AppSafetyTests", AppSafetyTests.allTests)
         ]
         var passed = 0, skipped = 0, failed = 0
         for (suiteName, tests) in suites {

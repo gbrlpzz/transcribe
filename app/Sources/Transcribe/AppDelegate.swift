@@ -268,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupHotKey() {
-        guard let parsed = HotKey.parse(config.hotkey) else {
+        guard let parsed = KeyCombo.parse(config.hotkey) else {
             NSLog("Transcribe: could not parse hotkey %@", config.hotkey)
             return
         }
