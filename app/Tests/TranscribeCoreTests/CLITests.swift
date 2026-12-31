@@ -1,4 +1,5 @@
 import Foundation
+import Speech
 import TranscribeCore
 import TranscribeCLI
 
@@ -24,6 +25,13 @@ enum CLITests {
         guard case .failure = TranscribeCLI.parse(["transcribe"]) else {
             throw TestFailure("no inputs must fail")
         }
+    }
+
+    static func neverAsksForSpeechPermissionButStopsWhenDenied() async throws {
+        try await TranscribeCLI.ensureSpeechAuthorized(prompt: false, status: .notDetermined)
+        do { try await TranscribeCLI.ensureSpeechAuthorized(prompt: false, status: .denied) }
+        catch let e as CLIError { return try requireEqual(e.exitCode, 5) }
+        throw fail("denied must stop the run")
     }
 
     static func exitCodesPinDocumentedValues() throws {
@@ -54,6 +62,7 @@ enum CLITests {
             ("parseHappy", parseHappy),
             ("parseRejectsUnknownOption", parseRejectsUnknownOption),
             ("parseRejectsNoInputs", parseRejectsNoInputs),
+            ("neverAsksForSpeechPermissionButStopsWhenDenied", neverAsksForSpeechPermissionButStopsWhenDenied),
             ("exitCodesPinDocumentedValues", exitCodesPinDocumentedValues),
             ("resolveAutoHeuristic", resolveAutoHeuristic),
         ]

@@ -23,9 +23,7 @@ sudo ln -sf /Applications/Transcribe.app/Contents/MacOS/Transcribe /usr/local/bi
 (The link name must be exactly lowercase `transcribe` — that is what selects
 CLI mode inside the single app binary. Any directory on `PATH` works.)
 
-First run may raise two one-time macOS prompts: Speech Recognition permission
-(approve once), and per-language voice assets downloaded by the OS on first
-use of that language.
+macOS downloads the voice assets of a language on its first use.
 
 ## The one command
 

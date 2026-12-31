@@ -80,7 +80,7 @@ public enum TranscribeCLI {
             return e.exitCode
         }
         do {
-            try await ensureSpeechAuthorized()
+            try await ensureSpeechAuthorized(prompt: false)
             let locales = try await fileLocales(LocaleManager(), pinned: inv.localeFlag)
             let vocabulary = AppConfig.load().vocabulary
 
@@ -187,11 +187,18 @@ public enum TranscribeCLI {
         }
     }
 
-    /// np-G1: without speech-recognition authorization the pipeline emits
-    /// nothing at all. Gate it explicitly; one-time prompt when undetermined.
-    public static func ensureSpeechAuthorized() async throws {
-        switch SFSpeechRecognizer.authorizationStatus() {
+    /// np-G1: with speech recognition denied the pipeline emits nothing at
+    /// all, so stop here. Undetermined: the app asks once. The CLI must not —
+    /// macOS puts the question to the program that launched it and kills the
+    /// process when that one declares no use of speech (agents, some
+    /// terminals) — and need not: files transcribe regardless.
+    public static func ensureSpeechAuthorized(
+        prompt: Bool = true,
+        status: SFSpeechRecognizerAuthorizationStatus = SFSpeechRecognizer.authorizationStatus()
+    ) async throws {
+        switch status {
         case .authorized: return
+        case .notDetermined where !prompt: return
         case .notDetermined:
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 SFSpeechRecognizer.requestAuthorization { _ in cont.resume() }
