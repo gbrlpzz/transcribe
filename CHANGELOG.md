@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.1 — The missing language
+
+- Fixed: after an upgrade from an early version, a language could stay
+  missing for good, and its speech came out as nonsense in another one. macOS
+  lets an app reserve five languages and keeps them; older versions had filled
+  the five. The app now gives back those it no longer uses, and logs a
+  language that fails to install.
+- Fixed: the hidden pills told each other to hide 65,000 times at launch, a
+  second of wasted CPU, and could do it again after a dictation.
+
 ## 1.5.0 — For you and your agents
 
 - Agents: the app carries its own skill and `transcribe` command. One line
