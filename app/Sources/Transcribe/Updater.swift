@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import TranscribeCore
 
 /// Lean full-auto updater: on launch the app checks GitHub for a newer
 /// release; if one exists it downloads the zip, swaps the bundle via a
@@ -103,9 +104,9 @@ enum Updater {
                 let copy = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"),
                                            arguments: [app.path, incoming.path])
                 copy.waitUntilExit()
-                guard copy.terminationStatus == 0 else {
+                guard copy.terminationStatus == 0, UpdateGuard.sameSigner(incoming, as: dest) else {
                     try? FileManager.default.removeItem(at: incoming)
-                    NSLog("Transcribe: auto-update could not stage beside %@", dest.path)
+                    NSLog("Transcribe: auto-update not staged, or not signed like %@", dest.path)
                     return
                 }
                 DispatchQueue.main.async { swapAndRelaunch(dest: dest) }

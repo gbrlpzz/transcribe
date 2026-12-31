@@ -11,7 +11,7 @@ through Apple's on-device speech stack.
   In Auto, the app asks macOS for the assets of your first three system languages at launch.
 - The only network access in the app is the update check: at every launch it asks the GitHub
   releases API for the latest version and, when one is newer, downloads that release and
-  replaces itself. Nothing about you or your audio is sent.
+  replaces itself, provided it carries the same signature. Nothing about you or your audio is sent.
 
 ## Stored data
 

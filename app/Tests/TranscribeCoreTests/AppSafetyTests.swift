@@ -59,11 +59,44 @@ enum AppSafetyTests {
         engine.cancel()
     }
 
+    // MARK: Updates
+
+    /// A signed app bundle in `dir`; ad-hoc, so its requirement is its own hash.
+    static func bundle(_ name: String, in dir: URL, version: String, sign: Bool = true) throws -> URL {
+        let app = dir.appendingPathComponent(name + ".app"), macOS = app.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: macOS.appendingPathComponent("T").path)
+        let plist = ["CFBundleExecutable": "T", "CFBundleIdentifier": "test.t", "CFBundleShortVersionString": version]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        tool.arguments = sign ? ["--force", "--sign", "-", app.path] : ["--remove-signature", app.path]
+        tool.standardError = FileHandle.nullDevice
+        try tool.run(); tool.waitUntilExit()
+        try requireEqual(tool.terminationStatus, 0, "codesign")
+        return app
+    }
+
+    static func updateMustBeIntactAndFromTheSameSigner() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("signer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let running = try bundle("Running", in: dir, version: "1")
+        let same = dir.appendingPathComponent("Same.app")
+        try FileManager.default.copyItem(at: running, to: same)
+        try require(UpdateGuard.sameSigner(same, as: running), "the same signature is accepted")
+        try require(!UpdateGuard.sameSigner(try bundle("Other", in: dir, version: "2"), as: running), "another signature")
+        try require(!UpdateGuard.sameSigner(try bundle("Bare", in: dir, version: "1", sign: false), as: running), "no signature")
+        try Data("changed".utf8).write(to: same.appendingPathComponent("Contents/Info.plist"))
+        try require(!UpdateGuard.sameSigner(same, as: running), "altered after signing")
+    }
+
     static var allTests: [(String, TestCase)] {
         [
             ("everyLetterAndDigitMapsToItsOwnKey", everyLetterAndDigitMapsToItsOwnKey),
             ("hotkeyParsesModifiersAndRejectsUnknownKeys", hotkeyParsesModifiersAndRejectsUnknownKeys),
             ("failedStartLeavesTheEngineReadyForTheNext", failedStartLeavesTheEngineReadyForTheNext),
+            ("updateMustBeIntactAndFromTheSameSigner", updateMustBeIntactAndFromTheSameSigner),
         ]
     }
 }
